@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import random
+import re
 
 import requests
 from PIL import Image, ImageDraw
@@ -200,6 +201,31 @@ def list_installed_models(host: str = DEFAULT_HOST, timeout: int = 5) -> List[st
     return [m["name"] for m in response.json().get("models", [])]
 
 
+def _parse_parameter_count(tag: str) -> Tuple[Optional[float], bool]:
+    """Extract parameter count from a model tag.
+
+    Returns (size_in_billions, is_parseable).
+    For MoE tags like '30b-a3b', returns the first size token (30).
+    Tags without parseable sizes return (None, False).
+    """
+    if ':' not in tag:
+        return None, False
+
+    size_part = tag.split(':', 1)[1]
+
+    # First size token only: '30b-a3b' is a 30B model with 3B active, so the
+    # leading 30 is the one that reflects judgement quality.
+    match = re.match(r'^(\d+(?:\.\d+)?)(?:[kmg])?b', size_part, re.IGNORECASE)
+    if match:
+        try:
+            value = float(match.group(1))
+            return value, True
+        except (ValueError, TypeError):
+            return None, False
+
+    return None, False
+
+
 def detect_vision_model(host: str = DEFAULT_HOST) -> Optional[str]:
     """Pick the best installed model that plausibly has a vision encoder.
 
@@ -217,7 +243,19 @@ def detect_vision_model(host: str = DEFAULT_HOST) -> Optional[str]:
             # Prefer an explicit 'instruct' build; thinking builds burn tokens
             # reasoning out loud before emitting the JSON we asked for.
             instruct = [m for m in matches if "instruct" in m.lower()]
-            return sorted(instruct or matches)[0]
+
+            # Sort by parameter count (largest first), with unparseable sizes at the end
+            def sort_key(model: str) -> Tuple:
+                is_instruct = "instruct" in model.lower()
+                size, parseable = _parse_parameter_count(model)
+                # We want: instruct > non-instruct (False < True), larger size > smaller size
+                # So: (not is_instruct, -size if parseable else infinity)
+                # For unparseable: use infinity so they sort after all parseable sizes
+                size_value = -size if parseable else float('inf')
+                return (not is_instruct, size_value)
+
+            sorted_models = sorted(instruct or matches, key=sort_key)
+            return sorted_models[0]
 
     return None
 

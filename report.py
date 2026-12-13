@@ -20,6 +20,7 @@ from pathlib import Path
 import csv
 import hashlib
 import sys
+from itertools import islice
 
 import click
 from tqdm import tqdm
@@ -108,8 +109,8 @@ def card(row, thumbs_dir_name: str, big: bool = False) -> str:
 
     return (
         f'<a class="card {decision}" href="file://{escape(row["filepath"])}" title="{tooltip}">'
-        f'<img src="{thumb}" loading="lazy" alt="">'
-        f'<div class="body"><div class="name">{escape(row["filename"])}'
+        + (f'<img src="{thumb}" loading="lazy" alt="">' if thumbs_dir_name else '')
+        + f'<div class="body"><div class="name">{escape(row["filename"])}'
         f' <span style="color:#8a919e">({row["confidence"]}{burst})</span></div>'
         + (f'<div class="issues">{issues}</div>' if issues else "")
         + (f'<div class="subject">{subject}</div>' if subject else "")
@@ -117,7 +118,7 @@ def card(row, thumbs_dir_name: str, big: bool = False) -> str:
     )
 
 
-def render(rows, thumbs_dir_name: str, csv_path: Path) -> str:
+def render(rows, thumbs_dir_name: str, csv_path: Path, limited=False) -> str:
     deletes = [r for r in rows if r["decision"] == "Delete"]
     failed = [r for r in rows if r["decision"] == "Failed"]
     keeps = [r for r in rows if r["decision"] == "Keep"]
@@ -130,7 +131,7 @@ def render(rows, thumbs_dir_name: str, csv_path: Path) -> str:
 
     sections = [f"""
 <h1>Culling report</h1>
-<p class="note">{escape(str(csv_path))} — click any photo to open the original.</p>
+<p class="note">{escape(str(csv_path))} — click any photo to open the original. {"Limited preview; full results in CSV." if limited else ""}</p>
 <div class="summary">
   <div>🟢 Keep {len(keeps)}</div><div>🟡 Review {len(review)}
   <span style="color:#8a919e">({len(burst_alts)} burst alternates)</span></div>
@@ -169,26 +170,32 @@ def render(rows, thumbs_dir_name: str, csv_path: Path) -> str:
             f"<style>{CSS}</style>" + "".join(sections))
 
 
-def generate_report(csv_path: Path, workers: int = 8) -> Path:
-    with open(csv_path, newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
+def generate_report(csv_path: Path, workers: int = 2, thumbnails: bool = False, limit: int = 1000) -> Path:
+    if not 1 <= limit <= 5000:
+        raise ValueError("Report limit must be 1–5000")
+    with open(csv_path,newline="",encoding="utf-8") as handle:
+        rows=list(islice(csv.DictReader(handle),limit+1))
     if not rows:
         raise click.ClickException(f"{csv_path} contains no results")
-
-    report_path = csv_path.with_suffix(".html")
-    thumbs_dir = csv_path.parent / (csv_path.stem + "_thumbs")
-    build_thumbs(rows, thumbs_dir, workers)
-    report_path.write_text(render(rows, thumbs_dir.name, csv_path), encoding="utf-8")
+    limited=len(rows)>limit
+    rows=rows[:limit]
+    report_path=csv_path.with_suffix(".html")
+    thumbs_dir=csv_path.parent/(csv_path.stem+"_thumbs")
+    if thumbnails:
+        build_thumbs(rows,thumbs_dir,min(4,max(1,workers)))
+    report_path.write_text(render(rows,thumbs_dir.name if thumbnails else "",csv_path,limited),encoding="utf-8")
     return report_path
 
 
 @click.command()
-@click.argument("target", type=click.Path(exists=True))
-@click.option("--workers", default=8, help="Parallel thumbnail extraction.")
-def main(target, workers):
-    """Build an HTML contact sheet from a culling run's CSV."""
-    csv_path = find_csv(Path(target))
-    report_path = generate_report(csv_path, workers)
+@click.argument("target",type=click.Path(exists=True))
+@click.option("--workers",default=2,help="Parallel thumbnail extraction (maximum four).")
+@click.option("--limit",default=1000,type=click.IntRange(1,5000),help="Maximum report photos.")
+@click.option("--thumbnails/--no-thumbnails",default=False,help="Save report image previews (default off).")
+def main(target,workers,limit,thumbnails):
+    """Build a bounded HTML review report from a culling run's CSV."""
+    csv_path=find_csv(Path(target))
+    report_path=generate_report(csv_path,workers,thumbnails,limit)
     print(f"Report: {report_path}\nOpen it with: open '{report_path}'")
 
 

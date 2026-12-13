@@ -161,11 +161,10 @@ Defaults live in `config.yaml` and every one of them is actually read; flags ove
 ## What it judges
 
 **Sharpness** — of the *main subject only*. Background blur is a creative choice and is
-ignored. The model sees the full frame plus a 100% centre crop so it can assess focus at
-the pixel level rather than guessing from a thumbnail.
+ignored. The model locates the subject in the full frame, then sees the subject crop plus native-preview detail patches. Focus can be uncertain when the evidence is insufficient. Contrast-normalised sharpness is supplementary evidence, not proof of optical focus.
 
 **Exposure** — as a category (good / slightly off / badly under / badly over), backed by
-an actual histogram measurement of clipped highlights and crushed shadows.
+preview histogram measurements of near-white and near-black pixels. RAW files also report sampled sensor saturation using channel white levels. Preview clipping alone cannot establish that RAW detail is unrecoverable.
 
 **Framing** — strong / fine / weak / broken, where "broken" means the subject is badly
 cut off or the frame is an accident.
@@ -174,8 +173,7 @@ cut off or the frame is an accident.
 on, in plain language.
 
 **Bursts and duplicates** — frames taken close together in time *that also look alike*
-are grouped; the strongest keeps its Keep, the rest drop to Review labelled as
-alternates. Both conditions are required, so a fast handheld sequence of different
+are grouped; the strongest is labelled best, and only near-identical weaker Keeps are demoted to Review. Both conditions are required, so a fast handheld sequence of different
 subjects is not merged, and a repeated setup hours apart is not either.
 
 The model reports categories rather than numeric scores, because "is the subject sharp
@@ -383,3 +381,28 @@ they were — removing any of them is a decision you make in your own catalogue.
 ## Licence
 
 MIT.
+
+### Film scans and optional camera EXIF
+
+The accurate analysis uses photographic settings when available as context
+for depth of field, motion and noise, not as evidence of a defect. Scanned
+film and files without EXIF follow the same visual checks. To exclude the
+copy camera's EXIF when digitizing negatives or slides, run the CLI with
+`--ignore-exif`. ExifTool is optional for more complete RAW capture settings.
+Original photographs and their metadata are never modified by the archive run.
+
+The EXIF-aware analysis also computes approximate optical context (crop
+factor, equivalent DOF aperture, hyperfocal distance and near/far DOF where
+focus distance is known). It uses a conventional viewing sharpness criterion,
+not a measurement of pixel sharpness. No focus distance is guessed. Signed
+exposure compensation informs visual assessment but never establishes a defect.
+
+### Large archive runs
+
+Use archive_run.py with --output for disk-backed resumable quality analysis.
+The same model and v7 quality checks run with one-image CPU lookahead by
+default; use --no-prefetch for fully sequential operation. Reuse the same
+arguments and database to resume. HTML reports and saved thumbnails are
+optional (--html-report and --report-thumbnails); no full-photo preview
+cache is written by default. A 10 GiB free-space reserve is enforced
+(--min-free-gib). Keep the results and people databases backed up.

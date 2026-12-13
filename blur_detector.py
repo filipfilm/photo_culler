@@ -114,6 +114,18 @@ class BlurDetector:
             if tile_vars.size == 0:
                 raise ValueError("image too small to tile")
 
+            # Stretch only reasonably textured, non-clipped tiles. This is supplementary
+            # evidence, never a proof of focus: noise and clipping can create edges.
+            norm_vars = []
+            for row in np.array_split(gray, TILES, axis=0):
+                for tile in np.array_split(row, TILES, axis=1):
+                    if min(tile.shape) < 8:
+                        continue
+                    lo, hi = np.percentile(tile, (5, 95))
+                    if hi - lo < 12 or hi >= 250 or lo <= 5:
+                        continue
+                    stretched = np.clip((tile.astype(np.float32) - lo) * 180 / (hi - lo), 0, 255)
+                    norm_vars.append(float(cv2.Laplacian(stretched.astype(np.uint8), cv2.CV_64F).var()))
             top = np.sort(tile_vars)[-min(TOP_TILES, tile_vars.size) :]
             peak_var = float(top.mean())
             global_var = float(laplacian.var())
@@ -122,7 +134,12 @@ class BlurDetector:
             normalized = (math.log10(max(peak_var, 1e-6)) - math.log10(PEAK_VAR_FLOOR)) / span
             score = float(np.clip(normalized, 0.0, 1.0))
 
+            norm_score = None
+            if norm_vars:
+                v = float(np.mean(sorted(norm_vars)[-TOP_TILES:]))
+                norm_score = float(np.clip((math.log10(max(v, 1e-6)) - math.log10(PEAK_VAR_FLOOR)) / span, 0, 1))
             return {
+                "normalized_sharpness_score": norm_score,
                 "sharpness_score": score,
                 "peak_tile_var": peak_var,
                 "global_var": global_var,

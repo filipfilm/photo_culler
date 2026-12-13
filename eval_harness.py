@@ -18,6 +18,8 @@ photographs, which is what prompted this harness existing at all.
 from collections import defaultdict
 from pathlib import Path
 import shutil
+import json
+from dataclasses import asdict
 import sys
 import tempfile
 import time
@@ -79,7 +81,7 @@ def build_set(sources, workdir: Path) -> dict:
         image = image.convert("RGB")
 
         for kind, transform in VARIANTS.items():
-            name = f"{source.stem}__{kind}.jpg"
+            name = f"{source.name}__{kind}.jpg"
             transform(image).save(workdir / name, quality=92)
             truth[name] = kind
 
@@ -93,7 +95,10 @@ def build_set(sources, workdir: Path) -> dict:
 @click.option("--measurement-only", is_flag=True,
               help="Test fast mode (no vision model). Only criterion 1 applies.")
 @click.option("--keep-files", is_flag=True, help="Leave the generated images in place.")
-def main(folder, model, count, measurement_only, keep_files):
+@click.option("--with-tags", is_flag=True, help="Also test archive metadata.")
+@click.option("--json-report", type=click.Path(dir_okay=False), default=None,
+              help="Save full benchmark outcomes to a separate JSON file.")
+def main(folder, model, count, measurement_only, keep_files, with_tags, json_report):
     """Check the pipeline against photographs whose correct handling is known."""
     folder = Path(folder)
     extensions = {".nef", ".cr2", ".cr3", ".arw", ".dng", ".raf", ".jpg", ".jpeg"}
@@ -116,7 +121,7 @@ def main(folder, model, count, measurement_only, keep_files):
             max_workers=8 if measurement_only else 1,
             use_ollama=not measurement_only,
             ollama_model=model,
-            with_tags=False,
+            with_tags=with_tags,
         )
     except Exception as e:
         click.echo(f"Could not start the culler:\n{e}")
@@ -170,11 +175,21 @@ def main(folder, model, count, measurement_only, keep_files):
             click.echo(f"         {result.filepath.name}")
 
     failed = [r for r in results if r.decision == FAILED]
-    if failed:
+    if failed or len(results) != len(truth) or not results:
+        ok = False
         click.echo(f"\n  {len(failed)} images failed to process")
 
-    click.echo(f"\n  {len(results)} images in {elapsed:.0f}s ({elapsed / len(results):.1f}s each)")
+    click.echo(f"\n  {len(results)} images in {elapsed:.0f}s ({elapsed / max(1, len(results)):.1f}s each)")
 
+    if json_report:
+        report = Path(json_report).expanduser()
+        # Exclusive create prevents an accidental overwrite of an existing file.
+        with report.open("x", encoding="utf-8") as handle:
+            json.dump({"model": culler.ollama_model, "passed": ok, "elapsed": elapsed,
+                       "expected": len(truth), "results": [
+                           {"variant": truth.get(r.filepath.name), **asdict(r)}
+                           for r in results]}, handle, default=str, indent=2)
+        click.echo(f"  JSON report: {report}")
     if keep_files:
         click.echo(f"  generated images left in {workdir}")
     else:

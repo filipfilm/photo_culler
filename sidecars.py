@@ -96,6 +96,11 @@ def culler_keywords(result: CullResult) -> List[str]:
         f"CullerSuggestedRating:{suggested_rating(result.metrics)}",
     ]
 
+    if result.metrics.raw_recovery.get("recoverable"):
+        keywords.append("Recoverable Underexposure")
+    if result.metrics.orientation in ("rotate_cw","rotate_ccw","rotate_180"):
+        keywords.append("Needs Rotation")
+
     if result.group_size > 1:
         role = "best" if result.is_best_of_group else "alternate"
         keywords.append(f"CullerBurst:{role}-of-{result.group_size}")
@@ -106,7 +111,7 @@ def culler_keywords(result: CullResult) -> List[str]:
 
 
 def _is_culler_keyword(keyword: str) -> bool:
-    return any(keyword.startswith(prefix) for prefix in CULLER_PREFIXES)
+    return keyword in ("Recoverable Underexposure","Needs Rotation") or any(keyword.startswith(prefix) for prefix in CULLER_PREFIXES)
 
 
 def _deduplicated(keywords: List[str]) -> List[str]:
@@ -145,6 +150,14 @@ def analysis_block(result: CullResult) -> Dict[str, str]:
         block["reason"] = metrics.verdict_reason
     if metrics.cv_sharpness is not None:
         block["measured_sharpness"] = f"{metrics.cv_sharpness:.2f}"
+    if metrics.focus_reason:
+        block["focus_reason"] = metrics.focus_reason
+    if metrics.cv_normalized_sharpness is not None:
+        block["normalized_sharpness"] = f"{metrics.cv_normalized_sharpness:.2f}"
+    if metrics.raw_saturated_fraction is not None:
+        block["raw_saturated_fraction"] = f"{metrics.raw_saturated_fraction:.4f}"
+    block["orientation"] = metrics.orientation
+    if metrics.raw_recovery: block["raw_recovery"] = json.dumps(metrics.raw_recovery)
     return block
 
 

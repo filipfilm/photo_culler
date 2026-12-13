@@ -5,8 +5,14 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 import io
 import logging
+import numpy as np
 
-from PIL import Image
+from PIL import Image, ImageOps
+
+try:
+    from .capture_settings import from_image, from_file
+except ImportError:
+    from capture_settings import from_image, from_file
 
 try:
     import rawpy
@@ -40,8 +46,9 @@ _DATETIME = 306
 class RawThumbnailExtractor:
     """Extracts a usable image from RAW and standard formats."""
 
-    def __init__(self, cache_dir: Optional[Path] = None):
+    def __init__(self, cache_dir: Optional[Path] = None, enrich_exif: bool = True):
         self.cache_dir = cache_dir
+        self.enrich_exif = enrich_exif
         self.logger = logging.getLogger(__name__)
         self.raw_extensions = RAW_EXTENSIONS
 
@@ -69,7 +76,10 @@ class RawThumbnailExtractor:
                         f"rawpy not installed, skipping RAW file {filepath.name}"
                     )
                     return None, {}
-                return self._extract_raw(filepath)
+                image, info = self._extract_raw(filepath)
+                if image is not None and self.enrich_exif:
+                    info["capture_settings"] = {**info.get("capture_settings", {}), **from_file(filepath)}
+                return image, info
 
             if suffix in HEIF_EXTENSIONS and not HEIF_AVAILABLE:
                 self.logger.warning(
@@ -79,8 +89,9 @@ class RawThumbnailExtractor:
                 return None, {}
 
             with Image.open(filepath) as image:
-                info = {"capture_time": self._capture_time_from_exif(image, filepath)}
-                return image.copy(), info
+                info = {"capture_time": self._capture_time_from_exif(image, filepath),
+                        "capture_settings": from_image(image)}
+                return ImageOps.exif_transpose(image), info
 
         except Exception as e:
             self.logger.error(f"Failed to extract image from {filepath.name}: {e}")
@@ -88,9 +99,29 @@ class RawThumbnailExtractor:
 
     # ------------------------------------------------------------------ internals
 
+    @staticmethod
+    def _raw_saturation(raw):
+        """Fraction of sampled sensor sites at their channel saturation level.
+        Not a pixel clipping fraction or proof of unrecoverable image detail.
+        Unsupported sensor layouts return None.
+        """
+        try:
+            values = raw.raw_image_visible[::3, ::3]
+            colors = raw.raw_colors_visible[::3, ::3]
+            if values.ndim != 2 or values.shape != colors.shape:
+                return None
+            levels = raw.camera_white_level_per_channel or [raw.white_level] * 4
+            levels = np.array([v if v and v > 0 else raw.white_level for v in levels])
+            if not values.size or colors.max() >= len(levels):
+                return None
+            return float(np.mean(values >= levels[colors]))
+        except Exception:
+            return None
+
     def _extract_raw(self, filepath: Path) -> Tuple[Optional[Image.Image], Dict]:
         try:
             with rawpy.imread(str(filepath)) as raw:
+                saturation = self._raw_saturation(raw)
                 # The embedded JPEG preview is both the fastest path to pixels and the
                 # place the camera's EXIF survives, so try it first.
                 try:
@@ -98,9 +129,11 @@ class RawThumbnailExtractor:
                     if thumb.format == rawpy.ThumbFormat.JPEG:
                         with Image.open(io.BytesIO(thumb.data)) as image:
                             info = {
-                                "capture_time": self._capture_time_from_exif(image, filepath)
+                                "capture_time": self._capture_time_from_exif(image, filepath),
+                                "raw_saturated_fraction": saturation,
+                                "capture_settings": from_image(image),
                             }
-                            return image.copy(), info
+                            return ImageOps.exif_transpose(image), info
                 except Exception:
                     pass
 
@@ -109,7 +142,7 @@ class RawThumbnailExtractor:
                 rgb = raw.postprocess(
                     use_camera_wb=True, half_size=True, no_auto_bright=False, output_bps=8
                 )
-                return Image.fromarray(rgb), {"capture_time": self._mtime(filepath)}
+                return Image.fromarray(rgb), {"capture_time": self._mtime(filepath), "raw_saturated_fraction": saturation}
 
         except Exception as e:
             self.logger.error(f"Failed to process RAW file {filepath.name}: {e}")
@@ -121,7 +154,7 @@ class RawThumbnailExtractor:
         try:
             exif = image.getexif()
             if exif:
-                raw_value = exif.get(_DATETIME_ORIGINAL) or exif.get(_DATETIME)
+                raw_value = exif.get_ifd(34665).get(_DATETIME_ORIGINAL) or exif.get(_DATETIME_ORIGINAL) or exif.get(_DATETIME)
                 if raw_value:
                     return datetime.strptime(str(raw_value), "%Y:%m:%d %H:%M:%S")
         except Exception:

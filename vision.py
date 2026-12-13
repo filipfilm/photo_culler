@@ -10,9 +10,8 @@ set of results. On startup we now send a randomly generated test image and refus
 unless the model describes it correctly -- and analysis failures raise instead of
 quietly becoming average scores.
 
-**Two passes.** Judging quality and writing archive metadata are different jobs, and a
-single prompt asking for both does neither well. Triage runs on everything; the tagging
-pass runs only on frames worth keeping.
+**Separate passes.** Full-frame triage, targeted focus inspection, and archive metadata
+are different jobs. Each analysed photograph receives all enabled passes.
 """
 
 from typing import Dict, List, Optional, Tuple
@@ -76,9 +75,12 @@ TRIAGE_SCHEMA = {
     "type": "object",
     "properties": {
         "subject": {"type": "string"},
+        "subject_box": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4},
+        "detail_boxes": {"type":"array","maxItems":3,"items":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":1000}}},
+        "orientation": {"type":"string","enum":["upright","rotate_cw","rotate_ccw","rotate_180","unknown"]},
         "subject_sharpness": {
             "type": "string",
-            "enum": ["sharp", "acceptable", "soft", "unusable"],
+            "enum": ["sharp", "acceptable", "soft", "unusable", "uncertain"],
         },
         "exposure": {
             "type": "string",
@@ -91,6 +93,9 @@ TRIAGE_SCHEMA = {
     },
     "required": [
         "subject",
+        "subject_box",
+        "detail_boxes",
+        "orientation",
         "subject_sharpness",
         "exposure",
         "framing",
@@ -98,6 +103,15 @@ TRIAGE_SCHEMA = {
         "verdict",
         "verdict_reason",
     ],
+}
+
+FOCUS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "subject_sharpness": {"type": "string", "enum": ["sharp", "acceptable", "soft", "unusable", "uncertain"]},
+        "reason": {"type": "string"},
+    },
+    "required": ["subject_sharpness", "reason"],
 }
 
 TAG_SCHEMA = {
@@ -124,7 +138,7 @@ TRIAGE_PROMPT = """You are helping a photographer sort through a shoot.
 
 Judge the photograph on its own terms. Shallow depth of field, deliberate motion blur,
 film grain, fog, rain, night scenes and low-contrast or minimal compositions are
-creative choices, not faults. Only the intended main subject needs to be sharp; a soft
+possible creative choices, not faults by themselves. Do not claim artistic intent as fact. Only the intended main subject needs to be sharp; a soft
 background is normal and good.
 
 subject - name what the photograph is actually of, in a few plain words: "two boys
@@ -132,11 +146,27 @@ eating ice cream", "woman in a black swimsuit", "empty beach at dusk". This is t
 the sharpness judgement below is about, so be specific about which element it is. Never
 answer with the words "main subject".
 
+subject_box - bounding rectangle around the intended subject(s) in the FULL image:
+[x_min, y_min, x_max, y_max], each on a 0 to 1000 scale, with top-left origin.
+Include ALL important foreground people or objects in the bounding rectangle, not only one
+member of a group. If the scene itself is the subject, include the full frame.
+For landscapes without a distinct subject use [0,0,1000,1000].
+detail_boxes - up to three rectangles in the same full-image coordinates around distinct
+important faces, heads or fine-detail subject areas. Include separate people when possible;
+do not include incidental background people. Return [] when not useful.
+orientation - upright, rotate_cw, rotate_ccw, rotate_180, or unknown. Check whether people,
+buildings, sky and gravity indicate the entire photo is sideways or upside down. Do not
+confuse a tilted horizon with a 90 degree rotation.
+
 subject_sharpness - how sharp is that subject only, ignoring the background:
   sharp       critically sharp, would hold up printed large
   acceptable  slightly soft but perfectly usable
   soft        noticeably soft; usable only small, or if the moment is special
   unusable    badly out of focus, or smeared by camera shake
+  uncertain   insufficient visible detail to judge optical focus
+
+Do not mistake darkness, clipping, grain, low contrast or small subjects for blur.
+Judge visible exposure only; JPEG preview clipping does not prove RAW data is lost.
 
 exposure - is detail recoverable?
   good | slightly_off | badly_under | badly_over
@@ -162,13 +192,16 @@ anything. If you are unsure, say review."""
 
 TAG_PROMPT = """Write photo library metadata for this photograph.
 
-description: one or two plain sentences saying what is actually in the photograph -
-subject, setting, action, mood. Write it for someone searching an archive years from
+description: one or two plain sentences stating only observable subject, setting and action.
+Use literal nouns: two adults and two children, not parents or a family unless
+the relationship is visibly established. Do not invent identity, location, time,
+weather or relationships. Do not infer dusk or sunshine from exposure defects. Write it for someone searching an archive years from
 now. Do not comment on sharpness, exposure or image quality.
 
 keywords: 5 to 10 short lowercase search terms covering subject, objects, type of
-location, activity, time of day or lighting, dominant colours, and mood. Single words or
-short phrases, no punctuation, no quality judgements."""
+location, activity, and distinctive visible objects. Use lighting, colours and mood only
+when clear and useful. Omit speculative or redundant tags rather than padding to ten.
+Single words or short phrases, no punctuation, no quality judgements."""
 
 VIEWS_WITH_CROP = (
     "You are given two views of ONE photograph: first the full frame, then a 100% centre "
@@ -441,39 +474,130 @@ class OllamaVisionAnalyzer:
 
     # ------------------------------------------------------------------ analysis
 
-    def triage(self, image: Image.Image) -> ImageMetrics:
-        """Quality judgement for one photograph. Raises on failure -- never guesses."""
-        views = self._views(image)
-        prompt = TRIAGE_PROMPT.format(
-            views=VIEWS_WITH_CROP if len(views) > 1 else VIEWS_SINGLE
-        )
-        triage_data = self._generate_json(prompt, views, TRIAGE_SCHEMA)
+    @staticmethod
+    def subject_crop(image: Image.Image, box) -> Optional[Image.Image]:
+        """Validate normalized model coordinates; never silently use the centre."""
+        if not isinstance(box, list) or len(box) != 4 or any(
+            not isinstance(v, int) or not 0 <= v <= 1000 for v in box
+        ):
+            return None
+        x0, y0, x1, y1 = box
+        if x1 - x0 < 20 or y1 - y0 < 20:
+            return None
+        w, h = image.size
+        bounds = (int(x0*w/1000), int(y0*h/1000), int(x1*w/1000), int(y1*h/1000))
+        crop = image.crop(bounds)
+        return crop if min(crop.size) >= 32 else None
 
-        cv_stats = self.blur_detector.measure(image)
-        exposure_stats = self.exposure_meter.measure(image)
+    def prepare_visual(self, image: Image.Image):
+        """CPU-only work: identical overview bytes and measurements, reusable per photo."""
+        return (self._encode(image, OVERVIEW_EDGE),
+                self.blur_detector.measure(image), self.exposure_meter.measure(image))
 
-        return ImageMetrics.from_triage(
-            triage_data,
-            cv_sharpness=cv_stats.get("sharpness_score"),
-            exposure_stats=exposure_stats,
-        )
+    def triage(self, image: Image.Image, capture_settings=None, prepared_visual=None) -> ImageMetrics:
+        """Full-frame judgment followed by an independent subject-focused pass."""
+        try:
+            from .capture_settings import capture_context
+        except ImportError:
+            from capture_settings import capture_context
+        context = capture_context(capture_settings)
+        overview, cv_stats, exposure_stats = prepared_visual if prepared_visual is not None else self.prepare_visual(image)
+        data = self._generate_json(TRIAGE_PROMPT.format(views=VIEWS_SINGLE) + context, [overview], TRIAGE_SCHEMA)
+        box = data.get("subject_box")
+        detail_boxes = [b for b in (data.get("detail_boxes") or [])[:3] if self.subject_crop(image,b) is not None]
+        if self.subject_crop(image,box) is not None and detail_boxes:
+            all_boxes=[box]+detail_boxes
+            box=[min(b[0] for b in all_boxes),min(b[1] for b in all_boxes),
+                 max(b[2] for b in all_boxes),max(b[3] for b in all_boxes)]
+        crop = self.subject_crop(image, box)
+        focus_reason = ""
+        if self.use_detail_crop and crop is not None:
+            # Show the subject in context and in detail. A wide subject may not fit
+            # into a single pixel-level crop, so inspect overlapping detail patches.
+            views = [self._encode(crop, 1536)]
+            w, h = crop.size
+            for detail_box in detail_boxes:
+                detail=self.subject_crop(image,detail_box)
+                if detail is not None: views.append(self._encode(detail,DETAIL_CROP))
+            if len(views)==1 and max(w, h) > DETAIL_CROP:
+                for fx, fy in (((0.25, 0.5), (0.5, 0.5), (0.75, 0.5)) if w >= h else ((0.5, 0.2), (0.5, 0.5), (0.5, 0.8))):
+                    cw, ch = min(w, DETAIL_CROP), min(h, DETAIL_CROP)
+                    x = max(0, min(w-cw, int(w*fx-cw/2)))
+                    y = max(0, min(h-ch, int(h*fy-ch/2)))
+                    patch = crop.crop((x,y,x+cw,y+ch))
+                    views.append(self._encode(patch, 0))
+            prompt = ("All images are views of the same subject region of one photograph. "
+                      "First is the entire subject crop, others are detail patches of important subject regions. For groups distinguish each important subject, not just the sharpest clothing or background. Accept usable detail; do not require every person to be critically sharp. "
+                      "Assess optical focus of the intended subject only. Ignore background blur. "
+                      "Sharp=crisp detail; acceptable=usable; soft=visibly blurred; unusable=severe blur. "
+                      "Uncertain=detail not assessable. Darkness, clipping or noise are not optical blur. "
+                      "Do not invent camera shake or background blur. Report visible subject detail briefly; do not restate EXIF or optical estimates unless directly relevant to an observed defect. "
+                      "Subject identified in overview: " + str(data.get("subject", "")))
+            focus = self._generate_json(prompt + context, views, FOCUS_SCHEMA)
+            data["subject_sharpness"] = focus.get("subject_sharpness", "uncertain")
+            if data["subject_sharpness"] not in FOCUS_SCHEMA["properties"]["subject_sharpness"]["enum"]:
+                data["subject_sharpness"] = "uncertain"
+            focus_reason = str(focus.get("reason", ""))
+        elif self.use_detail_crop:
+            data["subject_sharpness"] = "uncertain"
+            focus_reason = "No reliable subject crop"
+        if data.get("exposure") in ("badly_under", "badly_over") and data.get("subject_sharpness") in ("soft", "unusable"):
+            data["subject_sharpness"] = "uncertain"
+            focus_reason = "Severe exposure limits independent optical focus assessment; softness may reflect poor visibility."
+        # Remove stale focus claims from the overview; the detailed pass owns focus.
+        if self.use_detail_crop:
+            data["technical_issues"] = [i for i in data.get("technical_issues", [])
+                if not any(t in str(i).lower() for t in ("blur", "focus", "camera shake", "softness"))]
+        if data.get("subject_sharpness") in ("soft", "unusable", "uncertain") and data.get("verdict") == "keep":
+            data["verdict"] = "review"
+        metrics = ImageMetrics.from_triage(data, cv_sharpness=cv_stats.get("sharpness_score"), exposure_stats=exposure_stats)
+        metrics.cv_normalized_sharpness = cv_stats.get("normalized_sharpness_score")
+        metrics.subject_box = box if crop is not None else None
+        metrics.focus_reason = focus_reason
+        metrics.capture_settings = dict(capture_settings or {})
+        orientation=data.get("orientation","unknown")
+        suspect=(orientation in ("rotate_cw","rotate_ccw","rotate_180") or
+            data.get("framing") in ("weak","broken") or
+            any("tilt" in str(i).lower() for i in data.get("technical_issues",[])) or
+            "hero" in str((capture_settings or {}).get("camera","")).lower())
+        metrics.orientation=orientation if orientation=="upright" else "unknown"
+        if suspect:
+            try: metrics.orientation=self.check_orientation(image)
+            except Exception: pass
+        return metrics
 
-    def describe(self, image: Image.Image) -> Tuple[str, List[str]]:
+    def check_orientation(self,image):
+        schema={"type":"object","properties":{"best":{"type":"integer","enum":[0,1,2,3,4]},"reason":{"type":"string"}},"required":["best","reason"]}
+        first=self._generate_json("Look at this photograph as displayed. Is it already upright (0), does it need a clockwise 90 degree rotation (1), a counterclockwise 90 degree rotation (2), or a 180 degree rotation (3)? If uncertain choose 4. Use gravity, people, vertical structures and sky. A tilted horizon is not a sideways photograph.",[self._encode(image,1024)],schema)
+        proposed=first.get("best")
+        if proposed==0: return "upright"
+        if proposed not in (1,2,3): return "unknown"
+        variants=[image,image.transpose(Image.Transpose.ROTATE_270),image.transpose(Image.Transpose.ROTATE_90),image.transpose(Image.Transpose.ROTATE_180)]
+        reply=self._generate_json("These are four rotations of exactly the same photo in this order: 0 original, 1 clockwise 90 degrees, 2 counterclockwise 90 degrees, 3 upside down. Which is physically upright based on gravity, sky, people and buildings? If uncertain choose 4. Do not correct a merely tilted horizon.",[self._encode(i,640) for i in variants],schema)
+        if reply.get("best")!=proposed: return "unknown"
+        return {1:"rotate_cw",2:"rotate_ccw",3:"rotate_180"}[proposed]
+
+    def assess_recovery(self,original,recovered):
+        schema={"type":"object","properties":{"recoverable":{"type":"boolean"},"reason":{"type":"string"}},"required":["recoverable","reason"]}
+        return self._generate_json("Two versions of the same RAW photograph: first embedded camera preview, second a trial brighter RAW development. Does the second restore meaningfully usable brightness and subject shadow detail without excessive noise or unacceptable subject highlight loss? Say true only if there is visible improvement useful for an editor. Do not confuse optical focus with exposure recovery. A dark artistic image need not be brightened; if unsure say false.",[self._encode(original,1024),self._encode(recovered,1024)],schema)
+
+    def describe(self, image: Image.Image, overview=None) -> Tuple[str, List[str]]:
         """Archive description and keywords. Best-effort: metadata is not worth a crash."""
         try:
-            data = self._generate_json(TAG_PROMPT, [self._encode(image, OVERVIEW_EDGE)], TAG_SCHEMA)
+            data = self._generate_json(TAG_PROMPT, [overview if overview is not None else self._encode(image, OVERVIEW_EDGE)], TAG_SCHEMA)
         except Exception as e:
             self.logger.warning(f"Tagging pass failed: {e}")
             return "", []
 
         return str(data.get("description", "")).strip(), _clean_keywords(data.get("keywords", []))
 
-    def analyze(self, image: Image.Image, with_tags: bool = True) -> ImageMetrics:
-        """Full analysis: triage, then tagging unless the frame is being rejected."""
-        metrics = self.triage(image)
+    def analyze(self, image: Image.Image, with_tags: bool = True, capture_settings=None, prepared_visual=None) -> ImageMetrics:
+        """Full analysis: triage, targeted focus, then tagging if enabled."""
+        prepared_visual = prepared_visual if prepared_visual is not None else self.prepare_visual(image)
+        metrics = self.triage(image, capture_settings=capture_settings, prepared_visual=prepared_visual)
 
-        if with_tags and metrics.verdict != "delete":
-            description, keywords = self.describe(image)
+        if with_tags:
+            description, keywords = self.describe(image, overview=prepared_visual[0])
             metrics.description = description
             metrics.keywords = keywords
 

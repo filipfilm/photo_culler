@@ -90,21 +90,22 @@ def test_two_witnesses_delete():
     ) == DELETE
 
 
-def test_confirmed_exposure_deletes():
-    """Model and histogram agree the exposure is beyond recovery."""
+def test_preview_clipping_requires_review():
+    """Preview clipping does not prove RAW data is beyond recovery."""
     assert decide(
         verdict="delete",
         subject_sharpness="acceptable",
         exposure="badly_over",
         exposure_stats={"blown_fraction": 0.4},
-    ) == DELETE
+    ) == REVIEW
 
 
-def test_fatal_issue_deletes():
-    """Some frames are accidents and need no second witness."""
+def test_fatal_issue_requires_confirmation():
+    """A model-only accidental-frame claim is not sufficient."""
     assert decide(
         verdict="delete", technical_issues=["lens cap on"], cv_sharpness=SHARP
-    ) == DELETE
+    ) == REVIEW
+    assert decide(verdict="delete", technical_issues=["lens cap on"], cv_sharpness=0, exposure_stats={"crushed_fraction": 0.99}) == DELETE
 
 
 # --------------------------------------------------------------- measurement raising concern

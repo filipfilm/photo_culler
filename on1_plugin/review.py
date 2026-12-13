@@ -361,6 +361,10 @@ class ReviewWindow:
             lines.append("issues: " + ", ".join(result.issues))
         if metrics.verdict_reason:
             lines.append(metrics.verdict_reason)
+        if metrics.focus_reason:
+            lines.append("Focus: " + metrics.focus_reason)
+        if metrics.raw_saturated_fraction is not None:
+            lines.append(f"RAW saturated sensor sites: {metrics.raw_saturated_fraction:.2%}")
         if result.group_size > 1:
             role = "best" if result.is_best_of_group else "alternate"
             lines.append(f"burst: {role} of {result.group_size}")

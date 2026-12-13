@@ -60,7 +60,9 @@ class CullDecider:
         """
         if metrics.cv_sharpness is None:
             return False
-        return not _has_sharp_evidence(metrics.cv_sharpness)
+        return not _has_sharp_evidence(metrics.cv_sharpness) and (
+            metrics.cv_normalized_sharpness is None or not _has_sharp_evidence(metrics.cv_normalized_sharpness)
+        )
 
     @staticmethod
     def _measurement_confirms_exposure(metrics: ImageMetrics) -> bool:
@@ -91,7 +93,8 @@ class CullDecider:
         score has innocent explanations -- fog, snow, deliberate softness. Only a frame
         with essentially no fine detail at all trips this.
         """
-        return metrics.cv_sharpness is not None and metrics.cv_sharpness < NO_DETAIL_THRESHOLD
+        return (metrics.cv_sharpness is not None and metrics.cv_sharpness < NO_DETAIL_THRESHOLD
+                and (metrics.cv_normalized_sharpness is None or not _has_sharp_evidence(metrics.cv_normalized_sharpness)))
 
     # ------------------------------------------------------------------ decision
 
@@ -101,17 +104,24 @@ class CullDecider:
         sharpness = metrics.subject_sharpness
         exposure = metrics.exposure
 
+        if metrics.raw_recovery.get("recoverable"):
+            # A useful RAW development is an editing task, never a reject.
+            return REVIEW, 0.75, issues
+        if metrics.orientation in ("rotate_cw","rotate_ccw","rotate_180"):
+            if "needs rotation" not in issues: issues.append("needs rotation")
+            return REVIEW, 0.75, issues
+
         if verdict == "delete":
             # Witness 1 is the model. Find a second one before acting on it.
-            if self._has_fatal_issue(metrics):
+            # A preview cannot establish RAW recoverability. Reserve rejection for
+            # corroborated near-blank accidents or optical blur, otherwise review.
+            blank = max(metrics.blown_fraction or 0, metrics.crushed_fraction or 0) >= 0.98
+            if self._has_fatal_issue(metrics) and blank:
                 return DELETE, 0.90, issues
+            if exposure in ("badly_under", "badly_over"):
+                return REVIEW, 0.65, issues
 
             blur_case = sharpness == "unusable" and self._measurement_confirms_blur(metrics)
-            exposure_case = (
-                exposure in ("badly_under", "badly_over")
-                and self._measurement_confirms_exposure(metrics)
-            )
-
             if blur_case and self._sharp_evidence_blocks_delete(metrics):
                 # The model called it unusable but the frame provably contains crisp
                 # detail. Shallow depth of field reads as "blurry" to a model looking at
@@ -119,7 +129,7 @@ class CullDecider:
                 issues.append("model and measurement disagree on sharpness")
                 return REVIEW, 0.50, issues
 
-            if blur_case or exposure_case:
+            if blur_case:
                 return DELETE, 0.85, issues
 
             # Model wants it gone but nothing corroborates. Not enough to delete.
@@ -145,7 +155,7 @@ class CullDecider:
                     return REVIEW, 0.55, issues
                 return KEEP, confidence, issues
 
-            if sharpness == "unusable" or exposure in ("badly_under", "badly_over"):
+            if sharpness in ("soft", "unusable", "uncertain") or exposure in ("badly_under", "badly_over"):
                 # Model said keep while flagging something serious. Contradictory.
                 return REVIEW, 0.50, issues
 
@@ -163,6 +173,8 @@ class CullDecider:
             issues.append("subject out of focus")
         elif metrics.subject_sharpness == "soft":
             issues.append("soft focus")
+        elif metrics.subject_sharpness == "uncertain":
+            issues.append("focus uncertain")
 
         if metrics.exposure == "badly_under":
             issues.append("severely underexposed")

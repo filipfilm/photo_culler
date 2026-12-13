@@ -1,7 +1,7 @@
 """Folder-level orchestration: caching, threading, and the fast/accurate modes."""
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
@@ -32,7 +32,7 @@ except ImportError:
 
 # Bumped whenever prompts, schemas or decision rules change, so that cached results from
 # an older version of the tool are recomputed instead of silently reused.
-ANALYSIS_VERSION = "3"
+ANALYSIS_VERSION = "7"
 
 DEFAULT_EXTENSIONS = (
     ".arw", ".cr2", ".cr3", ".nef", ".orf", ".raf", ".dng", ".rw2",
@@ -69,6 +69,9 @@ class BatchCuller:
         burst_gap_seconds: float = 3.0,
         sharp_evidence_vetoes_delete: bool = True,
         learning_enabled: bool = False,
+        ignore_capture_settings: bool = False,
+        retain_session_results: bool = True,
+        write_cache: bool = True,
     ):
         self.cache_dir = cache_dir
         self.mode = mode.lower()
@@ -77,9 +80,12 @@ class BatchCuller:
         self.with_tags = with_tags
         self.burst_gap_seconds = burst_gap_seconds
         self.learning_enabled = learning_enabled
+        self.ignore_capture_settings = ignore_capture_settings
+        self.retain_session_results = retain_session_results
+        self.write_cache = write_cache
         self.logger = logging.getLogger(__name__)
 
-        self.extractor = RawThumbnailExtractor(cache_dir)
+        self.extractor = RawThumbnailExtractor(cache_dir, enrich_exif=not ignore_capture_settings)
         self.blur_detector = BlurDetector()
         self.exposure_meter = ExposureMeter()
         self.decider = CullDecider(sharp_evidence_vetoes_delete=sharp_evidence_vetoes_delete)
@@ -120,10 +126,13 @@ class BatchCuller:
         file_key = "|".join([
             str(filepath.resolve()),
             str(filepath.stat().st_mtime_ns),
+            str(filepath.stat().st_size),
+            str(self.decider.sharp_evidence_vetoes_delete),
             self.mode,
             self.ollama_model or "local",
             "tags" if self.with_tags else "notags",
             ANALYSIS_VERSION,
+            "visual-only" if self.ignore_capture_settings else "exif-context",
         ])
         return self.cache_dir / (hashlib.md5(file_key.encode()).hexdigest() + ".json")
 
@@ -151,8 +160,9 @@ class BatchCuller:
             return None
 
     def _save_cached_result(self, result: CullResult):
+        if not self.write_cache: return
         cache_path = self._get_cache_path(result.filepath)
-        if not cache_path or result.decision == FAILED:
+        if not cache_path or result.decision == FAILED or (self.mode == "accurate" and self.with_tags and not result.metrics.description):
             return
 
         try:
@@ -221,16 +231,33 @@ class BatchCuller:
             processing_ms=(time.time() - start_time) * 1000,
         )
 
-    def _process_single_image(self, filepath: Path) -> CullResult:
-        start_time = time.time()
+    def prepare_image(self, filepath: Path):
+        """Read one photograph and its metadata; no inference in this method."""
+        started=time.monotonic()
+        try:
+            cached=self._load_cached_result(filepath)
+            if cached is not None:
+                return cached,None,None,time.monotonic()-started
+            image,info=self.extractor.extract_with_info(filepath)
+            if image is not None:
+                info["_prepared_phash"]=compute_phash(image)
+                if self.mode=="accurate":
+                    info["_prepared_visual"]=self.analyzer.prepare_visual(image)
+            return None,image,info,time.monotonic()-started
+        except Exception as e:
+            return self._build_failed_result(filepath,str(e),time.time()-(time.monotonic()-started)),None,None,time.monotonic()-started
 
-        cached = self._load_cached_result(filepath)
+    def _process_single_image(self, filepath: Path) -> CullResult:
+        return self.analyze_prepared(filepath,self.prepare_image(filepath))
+
+    def analyze_prepared(self, filepath: Path, prepared) -> CullResult:
+        cached,image,info,prepare_seconds=prepared
+        # Report active processing time, excluding queue wait.
+        start_time=time.time()-prepare_seconds
         if cached is not None:
             self._record_session_result(cached)
             return cached
-
         try:
-            image, info = self.extractor.extract_with_info(filepath)
             if image is None:
                 result = self._build_failed_result(
                     filepath, "unsupported or unreadable image", start_time
@@ -238,6 +265,8 @@ class BatchCuller:
                 self._record_session_result(result)
                 return result
 
+            if self.ignore_capture_settings:
+                info["capture_settings"] = {}
             if self.mode == "fast":
                 metrics = self._analyze_fast(image)
             else:
@@ -245,14 +274,27 @@ class BatchCuller:
                 # die to a timeout or an Ollama restart, and without this each of those
                 # blips permanently writes off a photograph as Failed.
                 try:
-                    metrics = self.analyzer.analyze(image, with_tags=self.with_tags)
+                    metrics = self.analyzer.analyze(image, with_tags=self.with_tags, capture_settings=info.get("capture_settings"), prepared_visual=info.get("_prepared_visual"))
                 except Exception as first_error:
                     self.logger.warning(
                         f"Analysis failed for {filepath.name} ({first_error}); retrying once"
                     )
                     time.sleep(RETRY_DELAY_SECONDS)
-                    metrics = self.analyzer.analyze(image, with_tags=self.with_tags)
+                    metrics = self.analyzer.analyze(image, with_tags=self.with_tags, capture_settings=info.get("capture_settings"), prepared_visual=info.get("_prepared_visual"))
 
+            metrics.raw_saturated_fraction = info.get("raw_saturated_fraction")
+            metrics.capture_settings = info.get("capture_settings", {})
+            try:
+                from .optics import depth_of_field
+            except ImportError:
+                from optics import depth_of_field
+            metrics.optical_context = depth_of_field(metrics.capture_settings)
+            if self.mode == "accurate":
+                try:
+                    from .raw_recovery import evaluate
+                except ImportError:
+                    from raw_recovery import evaluate
+                evaluate(filepath,image,metrics,self.analyzer)
             decision, confidence, issues = self.decider.decide(metrics)
             result = CullResult(
                 filepath=filepath,
@@ -262,7 +304,7 @@ class BatchCuller:
                 issues=issues,
                 processing_ms=(time.time() - start_time) * 1000,
                 capture_time=info.get("capture_time"),
-                phash=compute_phash(image),
+                phash=info.get("_prepared_phash"),
             )
             self._save_cached_result(result)
             self._record_session_result(result)
@@ -289,6 +331,7 @@ class BatchCuller:
         return sorted(
             p for p in folder_path.glob(pattern)
             if p.is_file() and p.suffix.lower() in normalized
+            and "cull_runs" not in p.relative_to(folder_path).parts
         )
 
     def cull_folder(
@@ -314,12 +357,18 @@ class BatchCuller:
         # directory) the next invocation resumes from where this one stopped.
         executor = ThreadPoolExecutor(max_workers=self.max_workers)
         try:
-            futures = {
-                executor.submit(self._process_single_image, path): path for path in image_files
-            }
+            pending_paths=iter(image_files)
+            futures={}
+            def submit_next():
+                path=next(pending_paths,None)
+                if path is not None:
+                    futures[executor.submit(self._process_single_image,path)]=path
+            for _ in range(self.max_workers*2): submit_next()
             with tqdm(total=len(image_files), desc="Analysing", unit="img") as pbar:
-                for future in as_completed(futures):
-                    path = futures[future]
+                while futures:
+                    done,_=wait(futures,return_when=FIRST_COMPLETED)
+                    future=next(iter(done))
+                    path=futures.pop(future)
                     try:
                         result = future.result()
                     except Exception as e:
@@ -343,6 +392,7 @@ class BatchCuller:
                             break
                     else:
                         consecutive_failures = 0
+                    submit_next()
         except KeyboardInterrupt:
             aborted = (
                 f"interrupted after {len(results)}/{len(image_files)} photographs; "
@@ -378,6 +428,7 @@ class BatchCuller:
     # ------------------------------------------------------------------ session
 
     def _record_session_result(self, result: CullResult):
+        if not self.retain_session_results: return
         self._session_results.append(result)
         self._session_summary_cache = None
 

@@ -12,8 +12,9 @@ catalogue, where it can be undone.
 
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Iterable
 import csv
+import json
 import logging
 
 import click
@@ -40,8 +41,10 @@ CSV_FIELDS = [
     "timestamp", "filepath", "filename", "decision", "confidence", "issues",
     "subject", "subject_sharpness", "exposure", "framing",
     "blur_score", "exposure_score", "composition_score", "overall_score",
-    "measured_sharpness", "burst_size", "best_of_burst", "duplicate_of",
+    "measured_sharpness", "normalized_sharpness", "raw_saturated_fraction", "preview_blown_fraction", "preview_crushed_fraction", "subject_box", "focus_reason", "burst_size", "best_of_burst", "duplicate_of",
     "description", "keywords", "processing_ms",
+    "aperture", "shutter_s", "iso", "focal_mm", "focal_35mm", "focus_distance_m",
+    "exposure_bias_ev", "flash", "camera", "lens", "capture_settings", "optical_context", "raw_recovery", "orientation", "action_keywords",
 ]
 
 
@@ -63,6 +66,7 @@ def common_options(func):
         click.option("--host", default=None, help="Ollama host URL."),
         click.option("--cache-dir", type=click.Path(), default=None,
                      help="Where analysis results are cached. Default: ~/.cache/photo_culler."),
+        click.option("--ignore-exif", is_flag=True, help="Ignore photographic settings (e.g. camera-digitized film)."),
         click.option("--no-cache", is_flag=True,
                      help="Disable the analysis cache and recompute everything."),
         click.option("--extensions", default=None,
@@ -83,8 +87,8 @@ def common_options(func):
                      help="Analyse and report without writing any sidecars."),
         click.option("--csv-file", type=click.Path(), default=None,
                      help="Write results here instead of a timestamped file in cull_runs/."),
-        click.option("--report/--no-report", "report", default=True,
-                     help="Build an HTML contact sheet next to the CSV (default on)."),
+        click.option("--report/--no-report", "report", default=False,
+                     help="Opt in to a limited HTML contact sheet (default off)."),
         click.option("--detail", is_flag=True, help="Print every photo as it is decided."),
         click.option("--verbose", is_flag=True, help="Debug logging."),
         click.option("--skip-vision-check", is_flag=True,
@@ -115,7 +119,7 @@ def print_result(result: CullResult):
         print(f"     keywords: {', '.join(metrics.keywords)}")
 
 
-def write_csv(path: Path, results: Sequence[CullResult]):
+def write_csv(path: Path, results: Iterable[CullResult]):
     path.parent.mkdir(parents=True, exist_ok=True)
     now = datetime.now().isoformat()
 
@@ -142,12 +146,26 @@ def write_csv(path: Path, results: Sequence[CullResult]):
                 "measured_sharpness": (
                     f"{metrics.cv_sharpness:.2f}" if metrics.cv_sharpness is not None else ""
                 ),
+                "normalized_sharpness": metrics.cv_normalized_sharpness,
+                "raw_saturated_fraction": metrics.raw_saturated_fraction,
+                "preview_blown_fraction": metrics.blown_fraction,
+                "preview_crushed_fraction": metrics.crushed_fraction,
+                "subject_box": metrics.subject_box,
+                "focus_reason": metrics.focus_reason,
                 "burst_size": result.group_size,
                 "best_of_burst": "yes" if result.is_best_of_group else "no",
                 "duplicate_of": result.duplicate_of or "",
                 "description": metrics.description or "",
                 "keywords": ", ".join(metrics.keywords or []),
                 "processing_ms": f"{result.processing_ms:.0f}",
+                **{k: metrics.capture_settings.get(k) for k in ("aperture","shutter_s","iso","focal_mm","focal_35mm","focus_distance_m","exposure_bias_ev","flash","camera","lens")},
+                "capture_settings": json.dumps(metrics.capture_settings),
+                "optical_context": json.dumps(metrics.optical_context),
+                "raw_recovery": json.dumps(metrics.raw_recovery),
+                "orientation": metrics.orientation,
+                "action_keywords": "; ".join(k for k,enabled in (
+                    ("Recoverable Underexposure",metrics.raw_recovery.get("recoverable")),
+                    ("Needs Rotation",metrics.orientation in ("rotate_cw","rotate_ccw","rotate_180"))) if enabled),
             })
 
 
@@ -249,6 +267,7 @@ def run_cull(sidecar_style: Optional[str], **kwargs) -> int:
             burst_gap_seconds=config.burst_gap_seconds,
             sharp_evidence_vetoes_delete=config.sharp_evidence_vetoes_delete,
             with_tags=with_tags,
+            ignore_capture_settings=kwargs.get("ignore_exif", False),
             verify_vision=config.verify_vision and not kwargs.get("skip_vision_check", False),
         )
     except (VisionUnavailable, ModelCannotSee) as e:
@@ -307,7 +326,7 @@ def run_cull(sidecar_style: Optional[str], **kwargs) -> int:
             print("    (ON1 must have created a .on1 file before the culler can update it)")
     if not dry_run:
         print(f"  results: {csv_path}")
-        if kwargs.get("report", True):
+        if kwargs.get("report", False):
             try:
                 from .report import generate_report
             except ImportError:

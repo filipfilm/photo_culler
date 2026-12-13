@@ -15,11 +15,14 @@ from datetime import timedelta
 from typing import Dict, List, Optional, Sequence
 import logging
 
+# OpenCV is already required for quality analysis. Avoid the SciPy binary
+# dependency of imagehash.phash; the DCT hash is computed locally.
 try:
-    import imagehash
-
+    import cv2
+    import numpy as np
+    from PIL import Image
     IMAGEHASH_AVAILABLE = True
-except ImportError:  # pragma: no cover - depends on environment
+except ImportError:
     IMAGEHASH_AVAILABLE = False
 
 try:
@@ -60,7 +63,10 @@ def compute_phash(image) -> Optional[str]:
     if not IMAGEHASH_AVAILABLE:
         return None
     try:
-        return str(imagehash.phash(image))
+        gray = np.asarray(image.convert("L").resize((32,32), Image.Resampling.LANCZOS), dtype=np.float32)
+        dct = cv2.dct(gray)[:8,:8]
+        bits = (dct > np.median(dct)).ravel()
+        return f"{int(''.join('1' if bit else '0' for bit in bits), 2):016x}"
     except Exception as e:
         logger.warning(f"Perceptual hash failed: {e}")
         return None
@@ -70,7 +76,7 @@ def _hash_distance(a: Optional[str], b: Optional[str]) -> Optional[int]:
     if not a or not b or not IMAGEHASH_AVAILABLE:
         return None
     try:
-        return imagehash.hex_to_hash(a) - imagehash.hex_to_hash(b)
+        return (int(a, 16) ^ int(b, 16)).bit_count()
     except Exception:
         return None
 
@@ -109,37 +115,35 @@ def group_photos(
 
     ordered = sorted(usable, key=order_key)
 
-    groups: List[PhotoGroup] = []
-    current: List[CullResult] = [ordered[0]]
+    return list(iter_ordered_groups(ordered, burst_gap_seconds, similar_distance))
 
-    for previous, result in zip(ordered, ordered[1:]):
-        prev_time = getattr(previous, "capture_time", None)
-        this_time = getattr(result, "capture_time", None)
 
-        if prev_time and this_time:
-            close_in_time = abs(this_time - prev_time) <= timedelta(seconds=burst_gap_seconds)
-        else:
-            close_in_time = False
-
-        distance = _hash_distance(
-            getattr(previous, "phash", None), getattr(result, "phash", None)
-        )
-        looks_alike = distance is not None and distance <= similar_distance
-
-        # Without hashes available, time proximity alone has to carry the grouping.
-        if distance is None:
-            same_burst = close_in_time
-        else:
-            same_burst = close_in_time and looks_alike
-
+def iter_ordered_groups(ordered, burst_gap_seconds=DEFAULT_BURST_GAP_SECONDS,
+                        similar_distance=SIMILAR_DISTANCE, max_group_size=None):
+    """Streaming grouping for already time-ordered usable results."""
+    current=[]
+    group_id=0
+    for result in ordered:
+        if not current:
+            current=[result]
+            continue
+        previous=current[-1]
+        prev_time=previous.capture_time
+        this_time=result.capture_time
+        close_in_time=bool(prev_time and this_time and abs(this_time-prev_time)<=timedelta(seconds=burst_gap_seconds))
+        distance=_hash_distance(previous.phash,result.phash)
+        anchor_distance=_hash_distance(current[0].phash,result.phash)
+        same_burst=(close_in_time and distance is not None and distance<=similar_distance
+                    and anchor_distance is not None and anchor_distance<=similar_distance
+                    and (max_group_size is None or len(current)<max_group_size))
         if same_burst:
             current.append(result)
         else:
-            groups.append(_finalize_group(len(groups), current))
-            current = [result]
-
-    groups.append(_finalize_group(len(groups), current))
-    return groups
+            yield _finalize_group(group_id,current)
+            group_id+=1
+            current=[result]
+    if current:
+        yield _finalize_group(group_id,current)
 
 
 def _finalize_group(group_id: int, members: List[CullResult]) -> PhotoGroup:
@@ -165,37 +169,10 @@ def annotate_results(
     near_identical = 0
 
     for group in groups:
-        for member in group.members:
-            member.group_id = group.group_id
-            member.group_size = group.size
-            member.is_best_of_group = member is group.best
-
-        if group.size == 1:
-            continue
-        bursts += 1
-
-        for member in group.members:
-            if member is group.best:
-                continue
-
-            distance = _hash_distance(
-                getattr(group.best, "phash", None), getattr(member, "phash", None)
-            )
-            if distance is not None and distance <= NEAR_IDENTICAL_DISTANCE:
-                member.duplicate_of = group.best.filepath.name
-                near_identical += 1
-
-            if demote_duplicates and member.decision == KEEP:
-                member.decision = REVIEW
-                member.confidence = min(member.confidence, 0.6)
-                label = (
-                    f"near-duplicate of {group.best.filepath.name}"
-                    if member.duplicate_of
-                    else f"weaker frame in burst of {group.size}"
-                )
-                if label not in member.issues:
-                    member.issues.append(label)
-                demoted += 1
+        counts=annotate_group(group,demote_duplicates)
+        bursts+=counts["bursts"]
+        demoted+=counts["demoted_to_review"]
+        near_identical+=counts["near_identical"]
 
     return {
         "groups": len(groups),
@@ -204,3 +181,25 @@ def annotate_results(
         "near_identical": near_identical,
         "hashing_available": IMAGEHASH_AVAILABLE,
     }
+
+
+def annotate_group(group,demote_duplicates=True):
+    """Annotate one bounded burst, without requiring the full archive in memory."""
+    demoted=near_identical=0
+    for member in group.members:
+        member.group_id=group.group_id
+        member.group_size=group.size
+        member.is_best_of_group=member is group.best
+        member.duplicate_of=None
+        if member is group.best: continue
+        distance=_hash_distance(group.best.phash,member.phash)
+        if distance is not None and distance<=NEAR_IDENTICAL_DISTANCE:
+            member.duplicate_of=group.best.filepath.name
+            near_identical+=1
+            if demote_duplicates and member.decision==KEEP:
+                member.decision=REVIEW
+                member.confidence=min(member.confidence,.6)
+                label=f"near-duplicate of {group.best.filepath.name}"
+                if label not in member.issues: member.issues.append(label)
+                demoted+=1
+    return {"bursts":int(group.size>1),"demoted_to_review":demoted,"near_identical":near_identical}

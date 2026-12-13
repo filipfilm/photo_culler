@@ -35,7 +35,7 @@ processing:
   # Fast mode is plain CPU work with no model loaded, so it parallelises freely.
   fast_workers: 8
 
-  # Generate descriptions and keywords for frames that are not being rejected.
+  # Generate descriptions and keywords for every analysed frame.
   # Roughly doubles the time per photo.
   tagging: true
 
@@ -43,7 +43,7 @@ processing:
 
 grouping:
   # Frames taken within this many seconds of each other, that also look alike, are
-  # treated as one burst; only the strongest frame stays in Keep.
+  # treated as one burst; only near-identical weaker frames are demoted.
   enabled: true
   burst_gap_seconds: 3.0
 

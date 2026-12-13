@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 # Categorical vocabularies the vision model is constrained to (see vision.py schemas).
-SHARPNESS_LEVELS = ("sharp", "acceptable", "soft", "unusable")
+SHARPNESS_LEVELS = ("sharp", "acceptable", "soft", "unusable", "uncertain")
 EXPOSURE_LEVELS = ("good", "slightly_off", "badly_under", "badly_over")
 FRAMING_LEVELS = ("strong", "fine", "weak", "broken")
 VERDICTS = ("keep", "review", "delete")
@@ -12,7 +12,7 @@ VERDICTS = ("keep", "review", "delete")
 # Categories are what the model can actually judge reliably; these numbers exist only
 # so the sidecar writers, CSV and star-rating suggestions have something continuous to
 # work with. Never threshold on them to make a decision -- decide on the category.
-SHARPNESS_SCORES = {"sharp": 0.90, "acceptable": 0.70, "soft": 0.40, "unusable": 0.10}
+SHARPNESS_SCORES = {"sharp": 0.90, "acceptable": 0.70, "soft": 0.40, "unusable": 0.10, "uncertain": 0.50}
 EXPOSURE_SCORES = {"good": 0.90, "slightly_off": 0.65, "badly_under": 0.20, "badly_over": 0.20}
 FRAMING_SCORES = {"strong": 0.90, "fine": 0.65, "weak": 0.40, "broken": 0.15}
 
@@ -43,6 +43,14 @@ class ImageMetrics:
 
     # Independent measurements, used to cross-check the model (see blur_detector.py
     # and exposure.py for why each one is trusted in only one direction).
+    cv_normalized_sharpness: Optional[float] = None
+    subject_box: Optional[List[int]] = None
+    focus_reason: str = ""
+    capture_settings: Dict = field(default_factory=dict)
+    optical_context: Dict = field(default_factory=dict)
+    raw_recovery: Dict = field(default_factory=dict)
+    orientation: str = "unknown"
+    raw_saturated_fraction: Optional[float] = None
     cv_sharpness: Optional[float] = None
     blown_fraction: Optional[float] = None
     crushed_fraction: Optional[float] = None

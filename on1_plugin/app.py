@@ -166,6 +166,11 @@ def fatal(message: str):
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "--people" in argv:
+        from people import DEFAULT_DB
+        from people_ui import run as review_people
+        review_people(DEFAULT_DB)
+        return 0
     fast = "--fast" in argv
     paths = [a for a in argv if not a.startswith("--")]
 

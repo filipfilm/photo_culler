@@ -7,10 +7,13 @@ PyYAML>=6.0
 
 # Blur analysis. Without OpenCV the culler still runs, but the technical
 # sharpness cross-check is disabled and every borderline photo goes to Review.
-opencv-python>=4.8.0
+opencv-python>=4.8.0,<5
 
 # Burst grouping and duplicate detection.
 ImageHash>=4.3.0
 
 # HEIC/HEIF support, which is what iPhones shoot.
 pillow-heif>=0.13.0
+
+# Required by the macOS ON1 launcher's interpreter preflight.
+ollama>=0.4.0

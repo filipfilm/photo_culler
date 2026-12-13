@@ -104,7 +104,7 @@ def check_interpreter(python: str) -> List[str]:
     if not Path(python).exists():
         return REQUIRED_MODULES
     probe = (
-        "import importlib, sys\n"
+        "import importlib.util, sys\n"
         f"missing = [m for m in {REQUIRED_MODULES!r} "
         "if importlib.util.find_spec(m) is None]\n"
         "print(','.join(missing))"

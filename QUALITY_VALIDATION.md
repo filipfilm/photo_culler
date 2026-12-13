@@ -1,4 +1,8 @@
-# Quality validation — analysis v4
+# Quality validation — development history
+
+For the latest v9 real-photo comparison, sustained runtime, thermal observations
+and caveats, see [Performance and limitations](PERFORMANCE.md). The sections below
+record earlier experiments and should not be read as current accuracy guarantees.
 
 Goal: reliable archive metadata and conservative technical culling at scale. Keep and
 Review are suggestions; Delete is a metadata label, never a file operation.

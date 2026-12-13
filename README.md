@@ -1,450 +1,267 @@
 # Photo Culler
 
-Offline photo culling with a local vision model. Point it at a shoot and it sorts every
-frame into **Keep**, **Review** or **Delete**, writes a description and keywords into
-your ON1 or XMP sidecars, and groups burst sequences so only the best frame of a run
-stays in Keep.
+**A local-first photographic archive assistant for macOS.** Spend less time sorting
+photographs and more time choosing the ones that matter.
 
-Everything runs on your own machine through [Ollama](https://ollama.com). No cloud, no
-API keys, no photographs leaving the computer.
+Photo Culler combines a local vision-language model, conventional image measurements,
+capture metadata and an optional face catalogue. It proposes technical culling
+decisions, descriptions, searchable keywords, burst selections and confirmed people
+tags. It works alongside ON1 Photo RAW and applications that read XMP sidecars.
 
-## It cannot delete your photographs
+> **Nothing deletes your photographs.** Delete is a suggested classification, not a
+> file operation. Always make the final selection yourself. AI judgments, focus
+> measurements and face groupings can all be wrong.
 
-This tool has no code that moves, renames or removes a photo file, and
-`test_no_destructive_operations.py` fails the build if any is ever added. The only
-things it writes are sidecars, its own cache, and a CSV report.
-
-**Delete is a keyword, not an action.** A rejected frame gets tagged
-`PhotoCuller:Delete` and is otherwise left exactly where it was. Acting on that is your
-job, in your own catalogue, where it can be undone.
-
-## The rule that shapes the verdicts
-
-**A photo wrongly sent to Review costs you a few seconds. A photo wrongly marked for
-deletion wastes your attention and erodes your trust in the tool.** So the Delete verdict
-requires two independent witnesses that agree: the vision model's judgement *and* a
-measurement that corroborates it. Neither can reject a frame alone.
-
-The practical consequence is that Review is often the largest pile. That is the tool
-working, not failing. It is a triage assistant, not a decision maker.
-
-## Install
-
-```bash
-pip install -r requirements.txt          # core, includes HEIC/HEIF for iPhone photos
-pip install -r requirements_photo.txt    # adds RAW support (NEF, CR2, ARW, DNG...)
-```
-
-Handles RAW (NEF, CR2, CR3, ARW, DNG, RAF, RW2, ORF), JPEG, and HEIC/HEIF. Mixed
-folders are fine — an iPhone shot and a Nikon RAW of the same moment group into the
-same burst, since capture time and appearance are what matter, not file format.
-
-Then install a vision model:
-
-```bash
-ollama pull qwen3-vl:8b-instruct         # 6 GB  - fast, good enough for triage
-ollama pull qwen3-vl:30b-a3b-instruct    # 20 GB - noticeably better judgement
-```
-
-Check the setup before running a whole shoot:
-
-```bash
-python vision.py
-```
-
-This sends the model a generated test image and refuses to continue unless it describes
-it correctly — see [Why the vision check exists](#why-the-vision-check-exists).
-
-## Use
-
-```bash
-# ON1 Photo RAW workflow: updates the .on1 sidecars ON1 already created
-python culler_on1.py ~/Photos/Shoot
-
-# Everything else (Lightroom, Bridge, Capture One): writes .xmp sidecars
-python culler_universal.py ~/Photos/Shoot
-
-# See what it would do without touching a single file
-python culler_universal.py ~/Photos/Shoot --dry-run --detail
-
-# Fast triage of a huge folder: measurement only, no model, never deletes
-python culler_universal.py ~/Photos/Shoot --fast
-```
-
-Results go to a timestamped CSV in `<folder>/cull_runs/`. An optional HTML contact
-sheet is available with `--report` or `python report.py <folder>`. CSVs use absolute
-photo paths and prefix formula-like text with an apostrophe to keep it inert in a
-spreadsheet. The report reader decodes that prefix for CSVs written by PhotoCuller.
-
-`--csv-file` requires a `.csv` destination. CSV and sidecar outputs reject symbolic
-links, multiply linked files, and paths that overlap input photos. Existing-file
-publication retains a hidden recovery entry or snapshot. Close other catalogue
-editors before writing, particularly on filesystems without atomic exchange support.
-A partial CLI run writes the available analysis and exits with a nonzero status.
-See the [audit implementation report](AUDIT_IMPLEMENTATION.md) for recovery steps,
-input limits, checkpoint compatibility, and the offline benchmark.
-
-Ollama requests use a loopback address by default and bypass redirects and environment
-proxies. To send photo pixels to a configured remote Ollama server, pass
-`--allow-remote` to the CLI or archive runner. The ON1 plugin uses loopback only.
-
-## The ON1 plugin
-
-For the other half of the job — a handful of frames you want looked at *now*, with the
-proposed metadata in front of you before any of it reaches the catalogue.
-
-```bash
-python3 on1_plugin/install.py
-```
-
-That builds `~/Applications/PhotoCuller.app`. In ON1 Photo RAW, select photographs in
-Browse, right-click, **Send to › Send to Other Application…**, and pick it once; ON1
-remembers it as **Send to › PhotoCuller** from then on. It also works by dragging photos
-onto the app's Dock icon, or from Finder's **Open With**.
-
-A window opens listing the selection, each frame analysed as it finishes. For every
-photograph you get the verdict, the preview, and a tick box per field:
-
-| Field | Default |
+| Documentation | Start here |
 | --- | --- |
-| Culling keywords (`PhotoCuller:Keep`, confidence, issues) | on |
-| Descriptive keywords — editable | on |
-| Description — editable, fills an empty caption | on |
-| Replace an existing caption | **off** |
-| Full analysis block | on |
-| Star rating | **off** |
+| [Installation guide](INSTALL.md) | Fresh installation, Python, dependencies, models and ON1 |
+| [Performance and limitations](PERFORMANCE.md) | Memory, smaller Macs, benchmarks, thermals and quality |
+| [People Archive](PEOPLE.md) | Face scanning, naming, matching and metadata |
+| [Ollama setup](OLLAMA_SETUP.md) | Local inference and troubleshooting |
+| [Quality validation](QUALITY_VALIDATION.md) | Historical experiments and current caveats |
+| [Technical audit](AUDIT_IMPLEMENTATION.md) | Checkpoints, safety, provenance and recovery |
 
-Keywords and descriptions are editable text, ratings default to off for the same reason
-they are opt-in on the command line, and nothing is written until you press **Write
-metadata**. Untick a photograph and it is skipped entirely. You choose `.on1`, `.xmp` or
-both; whichever the folder already uses is pre-selected.
+## What it does
 
-**ON1 has no plugin API for this.** It hosts Photoshop-format pixel plugins and ships a
-Lightroom `.lrplugin`, neither of which can be handed a selection of originals and asked
-to write metadata. "Send to Other Application" is the one door, so the plugin is a small
-application bundle — an AppleScript droplet that catches the open-documents event and
-hands the paths to Python. Two consequences worth knowing:
+- **Technical triage:** Keep, Review, or Delete suggestions, with reasons and
+  independent sharpness and exposure measurements. Failed analysis is not disguised
+  as a valid result.
+- **Subject-aware focus:** overview, subject crop and native-preview detail patches;
+  experimental eye crops in the archive runner. A preview is not the RAW sensor image.
+- **Exposure and editing clues:** clipping, RAW recovery evidence, rotation and
+  framing. These are suggestions, not edits to original files.
+- **Automatic descriptions and keywords:** searchable, normalized vocabulary.
+  No personal names are guessed by the language model.
+- **Burst organization:** capture timestamps and visual similarity identify
+  near-duplicates; technical ranking can demote redundant Keeps to Review.
+- **People Archive:** local face detection and embeddings, interactive anonymous
+  grouping, confirmed names, and additional match suggestions.
+- **Resumable archive analysis:** SQLite checkpoints, stage retries, CSV exports,
+  optional HTML reports and read-only hardware telemetry.
+- **Interactive ON1 integration:** review and edit proposed metadata before
+  explicitly publishing it to existing ON1 sidecars and/or XMP.
 
-- **Send To can supply a rendered copy.** For an ambiguous TIFF or PSD, choose the
-  exact analysis and write target in the dialog. A directly selected JPEG stays selected
-  even if a RAW with the same stem sits beside it.
-- **macOS keeps unsigned applications out of `~/Documents`, `~/Desktop` and
-  `~/Downloads`.** If the project lives in one of those, the installer also leaves a
-  readable copy in `~/Library/Application Support/PhotoCuller/` and the bundle runs that
-  — so re-run the installer after changing the code. Granting PhotoCuller.app Full Disk
-  Access in System Settings › Privacy & Security makes it run your working tree directly
-  instead. Photographs themselves are unaffected: they arrive as arguments from an
-  application you chose, which is exactly the case macOS permits.
+## Choose your workflow
 
-If Ollama is unavailable at startup the window offers measurement-only fast mode.
-For terminal diagnostics, run `python3 on1_plugin/app.py` with paths to your selection.
-
-For a whole shoot, use the command line instead — it caches, resumes, and writes a CSV
-and a contact sheet.
-
-## Long runs are safe to interrupt
-
-The folder CLI caches completed photos in `~/.cache/photo_culler` by default.
-An interrupted run returns available results once running workers finish. For large
-collections, use `archive_run.py` with a dedicated output folder and People database.
-It commits validated stages and quality results to SQLite and resumes compatible jobs
-with the same arguments. A tagging service failure leaves completed quality available
-and metadata pending. File symlinks and nested symlink directories are excluded when
-walking a selected folder. The selected archive root is resolved once.
-
-```bash
-python archive_run.py ~/Photos/Shoot --output ~/Photos/Shoot/cull_runs/archive
+```mermaid
+flowchart TD
+    A["Original photographs (read only)"] --> B["Quality analysis: local VLM + image measurements"]
+    A --> C["People: local YuNet + SFace"]
+    B --> D["CSV / resumable quality database"]
+    C --> E["Anonymous groups and match suggestions"]
+    E --> F["Photographer confirms names"]
+    D --> G["Review metadata"]
+    F --> H["Publish confirmed People keywords"]
+    G --> I["Approved XMP / ON1 sidecars"]
+    H --> I
+    I --> J["Search and review in your photo application"]
 ```
 
-Archive v9 uses new evidence provenance. Keep older checkpoints for historical exports
-and start a new v9 checkpoint for analysis. The archive writes timestamped CSV, summary
-JSON and bounded logs. The audit report describes [checkpoint compatibility and recovery](AUDIT_IMPLEMENTATION.md#compatibility-and-recovery).
+| Interface | Use it for | Writes photo metadata? |
+| --- | --- | --- |
+| Folder CLI | Small or medium shoots, unattended quality tagging | Yes, unless dry run |
+| Archive runner | Large resumable analysis and reports | No; report/database output only |
+| ON1 review app | A selection you want to inspect and edit interactively | Only on Write metadata |
+| People Archive | Finding recurring people across folders | On explicit name/clear confirmation or publish |
 
-### Options
+The interfaces share the analysis components, but are not interchangeable. In
+particular, the archive runner's CSV is not automatically imported into ON1, and
+the quality-review plugin does not automatically scan faces into People Archive.
 
-| Flag | Effect |
-|---|---|
-| `--fast` | Measurement only, no model. Sorts Keep/Review, never deletes. ~0.05 s/photo. |
-| `--dry-run` | Analyse and print results with report, sidecar and cache I/O disabled. |
-| `--model` | Pick an Ollama model. Default: auto-detect the best installed one. |
-| `--no-tags` | Skip descriptions and keywords. Roughly twice as fast. |
-| `--no-grouping` | Do not group bursts or demote near-duplicates. |
-| `--override` | Replace existing keywords and descriptions when completed metadata provides replacements. |
-| `--qualified-xmp` | Create `photo.ext.xmp` where no XMP exists. Use this convention only with a compatible catalogue. |
-| `--suggest-ratings` | Set stars on *unrated* photos. Off by default; never overwrites a rating you set. |
-| `--cache-dir` | Where results are cached. Default `~/.cache/photo_culler`; `--no-cache` disables. |
-| `--workers` | Parallel requests to Ollama (see [Speed](#speed)). |
-| `--report/--no-report` | Build the HTML contact sheet next to the CSV (default off). |
-| `--host`, `--allow-remote` | Choose an Ollama endpoint and explicitly allow off-device image transport when needed. |
-| `--detail` | Print every photo as it is decided. |
+## Quick start
 
-Defaults live in `config.yaml` and every one of them is actually read; flags override it.
+See [INSTALL.md](INSTALL.md) for all prerequisites and model downloads. On a
+configured Apple Silicon Mac, open Terminal in the checkout:
 
-## What it judges
-
-**Sharpness** — of the *main subject only*. Background blur is a creative choice and is
-ignored. The model locates the subject in the full frame, then sees the subject crop plus native-preview detail patches. Focus can be uncertain when the evidence is insufficient. Contrast-normalised sharpness is supplementary evidence, not proof of optical focus.
-
-**Exposure** — as a category (good / slightly off / badly under / badly over), backed by
-preview histogram measurements of near-white and near-black pixels. RAW files also report sampled sensor saturation using channel white levels. Preview clipping alone cannot establish that RAW detail is unrecoverable.
-
-**Framing** — strong / fine / weak / broken, where "broken" means the subject is badly
-cut off or the frame is an accident.
-
-**Technical issues** — closed eyes, camera shake, tilted horizon, an obstruction, and so
-on, in plain language.
-
-**Bursts and duplicates** — frames taken close together in time *that also look alike*
-are grouped; the strongest is labelled best, and only near-identical weaker Keeps are demoted to Review. Both conditions are required, so a fast handheld sequence of different
-subjects is not merged, and a repeated setup hours apart is not either.
-
-The model reports categories rather than numeric scores, because "is the subject sharp
-or soft" is a question it answers reliably while "rate the sharpness 0.0–1.0" is not.
-Scores still appear in the CSV and sidecars, derived from the categories, for sorting.
-
-## Choosing a model
-
-Measured on a Mac Studio M4 Max / 64 GB against a 32-image ground-truth set: 8 real
-photographs, each also supplied heavily defocused, three stops under and three stops
-over. These are the models' **raw verdicts**, before the decision layer's safety net, so
-they show what each model actually perceives. "Caught" means a ruined frame was not
-approved.
-
-| Model | Size | False deletes | Caught | Speed |
-|---|---|---|---|---|
-| `qwen3-vl:4b-instruct` | 3.3 GB | 0/8 | 3/24 | 3.8 s |
-| `qwen3-vl:8b-instruct` | 6.1 GB | 0/8 | 12/24 | 6.6 s |
-| **`qwen3-vl:30b-a3b-instruct`** | 20 GB | **0/8** | **23/24** | **5.5 s** |
-| `gemma4:31b` | 19 GB | 1/8 | 17/24 | 14.0 s |
-
-Numbers are from a second run after the context-size fix; the first run agreed within
-noise, except that the 30B model caught 24/24 rather than 23/24. Treat single-frame
-differences as run-to-run variance, not signal.
-
-**Recommendation for a 64 GB M4 Max: `qwen3-vl:30b-a3b-instruct`.** It never discarded a
-good photograph, caught essentially everything, and ran two and a half times faster than
-`gemma4:31b`. It is a mixture-of-experts model with roughly 3B parameters active per
-token, so it runs at about the speed of an 8B model while judging like a much larger
-one, and 20 GB of weights sits comfortably in 64 GB of unified memory.
-
-Use `qwen3-vl:8b-instruct` if you want to get through a large folder faster and are
-willing to work through a bigger Review pile. Do not use the 4B model for culling: it
-approves of everything, so it never makes a mistake and never finds a problem either.
-
-Run through the full pipeline rather than as raw verdicts, both `qwen3-vl:30b-a3b` and
-`gemma4:31b` pass: no original reaches Delete and no ruined frame stays in Keep. The
-photograph `gemma4:31b` wanted to throw away came back as Keep, because no measurement
-corroborated it — which is the two-witness rule doing the exact job it exists for. Run
-`eval_harness.py` to reproduce this on your own photographs.
-
-Two findings worth knowing:
-
-- **Model size is not the story.** `gemma4:31b` is the same weight class as the winner
-  but was slower, less accurate, and the only model to throw away a good photograph.
-- **All of these models read exposure poorly** — they will call a three-stop
-  underexposure "good". That is why exposure is measured from the histogram and the
-  measurement overrides the model. Sharpness is the reverse: models judge it well and
-  the measurement is the cross-check.
-
-## Speed
-
-Measured on the M4 Max: about 5.5 s per photo for triage with
-`qwen3-vl:30b-a3b-instruct`, 6.6 s with the 8B, 14 s with `gemma4:31b`. Tagging is a
-second pass over frames worth keeping, so a full run with descriptions and keywords
-lands near twice the triage figure; `--no-tags` skips it. `--fast` mode is around
-0.05 s per photo.
-
-**Do not reach for `--workers` first.** It defaults to 1 for the model path on purpose:
-one request already keeps Apple Silicon busy, and every extra Ollama slot wants its own
-context. If you do try it, give Ollama matching permission and watch memory:
-
-```bash
-OLLAMA_NUM_PARALLEL=2 ollama serve
-python culler_universal.py ~/Photos/Shoot --workers 2
+```sh
+source .venv/bin/activate
+python vision.py qwen3-vl:8b-instruct
+python culler_universal.py ~/Pictures/TestShoot --model qwen3-vl:8b-instruct --dry-run --detail
 ```
 
-The tool asks Ollama for an 8192-token context rather than letting it size from the
-model's 262,144-token maximum. That is a memory setting, not a speed one — per-photo
-time is the same either way — but it holds `qwen3-vl:30b-a3b-instruct` at 19.8 GB
-instead of 46 GB. At 46 GB a 64 GB machine has nothing spare, and adding workers tipped
-it into swap, where inference ran at disk speed with the GPU idling under 1%.
+Use a small folder of **copies** for your first test. Dry run prints proposals but
+does not write photo sidecars, reports or caches. Accurate mode requires a local
+vision model; CPU-only fast mode does not.
 
-`--fast` mode loads no model at all — it is plain CPU work, defaults to 8 workers, and
-got through 24 Nikon RAW files in 1.1 seconds.
+```sh
+# CPU-only preview, no model required.
+python culler_universal.py ~/Pictures/TestShoot --fast --dry-run --detail
 
-Use `--cache-dir ~/.cache/photo_culler` so re-running a folder only analyses what
-changed.
+# Generate XMP keywords and reports after reviewing the trial.
+python culler_universal.py ~/Pictures/TestShoot --model qwen3-vl:8b-instruct --report
 
-## Why the vision check exists
-
-Ask Ollama to analyse an image with a model that has no vision encoder and, depending on
-the version, it either rejects the request or quietly ignores the image and answers from
-the prompt alone. The previous version of this tool caught every error and substituted
-neutral 0.5 scores, so a run that never looked at a single pixel still produced a
-complete, plausible-looking set of results.
-
-Now the tool sends a randomly generated shape on startup and refuses to run unless the
-model reports the right colour and shape, and analysis failures raise instead of
-becoming average scores. `--skip-vision-check` exists but you should not use it.
-
-## Why "blurry" is not measured the obvious way
-
-The natural approach — average edge energy across the frame — throws away exactly the
-photographs you care about most. Shallow depth of field, fog, snow, minimal
-compositions and soft film scans are mostly smooth by intent, so a global sharpness
-average reads "blurry" while the subject is critically sharp. In the previous version
-this measurement could override the model, and sharp low-contrast frames were being sent
-to Delete with high confidence.
-
-So the frame is tiled and the *sharpest* tile decides: the question is "is any part of
-this critically sharp?", not "is it sharp on average". A crisp eye in a wash of bokeh
-scores high, as it should. On the ground-truth set that separates originals (0.78–1.00)
-from defocused copies (0.00) with nothing in between.
-
-The signal is still only trusted in one direction. A high score is real evidence of
-detail; a low score might just be fog. So it can veto a deletion but never cause one.
-
-## Checking it still works
-
-Two levels, both worth running after changing anything:
-
-```bash
-# Static checks for destructive filesystem calls.
-python test_no_destructive_operations.py
-
-# Decision-logic invariants. No model needed, runs instantly.
-python test_decision.py
-
-# Which formats are accepted, and that the two extension lists agree.
-python test_formats.py
-
-# The plugin: which file a Send To actually lands on, and that an unticked
-# field never reaches the sidecar.
-python -m pytest test_on1_plugin.py
-
-# End to end against your own photographs. Builds a ground-truth set by taking
-# real frames and also defocusing / under- / overexposing them, then checks that
-# no original is ever sent to Delete.
-python eval_harness.py ~/Photos/some-folder
-python eval_harness.py ~/Photos/some-folder --model qwen3-vl:8b-instruct
+# ON1: update .on1 sidecars that already exist.
+python culler_on1.py ~/Pictures/TestShoot --model qwen3-vl:8b-instruct
 ```
 
-The harness generates its images in a temporary directory and never writes to the
-folder you point it at.
+Supported by default: NEF, CR2/CR3, ARW, DNG, RAF, RW2, ORF, JPEG and HEIC/HEIF,
+subject to decoder support. RAW requires rawpy; HEIC/HEIF requires pillow-heif.
+The interactive plugin also handles TIFF/PSD when its decoder can read them.
+Film scans are supported; use `--ignore-exif` when the EXIF describes the camera
+that digitized the film rather than the original exposure.
 
-## Files
+## Large, resumable archive runs
 
-```
-vision.py         Ollama client: model detection, vision check, prompts, JSON schemas
-blur_detector.py  Tile-based sharpness measurement
-exposure.py       Histogram clipping measurement
-decision.py       Keep/Review/Delete, and the two-witness rule
-grouping.py       Burst and near-duplicate grouping
-batch.py          Folder orchestration, caching, threading
-extractor.py      RAW and standard image loading, capture times
-sidecars.py       ON1 .on1 and standard .xmp writers
-report.py         HTML contact-sheet report for reviewing a run
-config.py         Reads config.yaml
-cli.py            Shared command line
-culler_on1.py     Entry point, ON1 sidecars
-culler_universal.py  Entry point, XMP sidecars
+Install the face models as described in [INSTALL.md](INSTALL.md) first: the
+archive runner includes a face scan, even without the experimental eye-focus flag.
 
-on1_plugin/install.py  Builds PhotoCuller.app, the bundle ON1 sends photos to
-on1_plugin/app.py      Plugin entry point: analyse a selection, show the popup
-on1_plugin/review.py   The metadata popup
-on1_plugin/resolve.py  Resolves exact selections and offers render targets
-
-test_decision.py  Invariants for the two-witness rule
-test_formats.py   Accepted formats, and the two extension lists agreeing
-test_no_destructive_operations.py  Static filesystem checks
-test_on1_plugin.py  Which file gets culled, and which metadata reaches disk
-eval_harness.py   End-to-end check against generated ground truth
+```sh
+python archive_run.py ~/Pictures/MyArchive \
+  --model qwen3-vl:30b-a3b-instruct \
+  --output ~/PhotoCullerRuns/my-archive \
+  --db "$HOME/Library/Application Support/PhotoCuller/people_archive.sqlite3" \
+  --eye-focus
 ```
 
-## What gets written where
+Choose a model appropriate for your memory. Repeat the same command with the
+same model, folder and configuration to resume. Keep the two SQLite databases:
+the quality checkpoint is separate from the People catalogue. Archive v9
+validates model identity and file provenance; incompatible checkpoints are not
+silently reused. See [recovery notes](AUDIT_IMPLEMENTATION.md#compatibility-and-recovery).
 
-Sidecars can carry the following fields in both formats.
+The runner exports a timestamped quality CSV, summary JSON and logs, not photo
+metadata. `--html-report` adds a limited report; `--report-thumbnails` opts into
+saved preview images. The default free-space reserve is 10 GiB. Keep outputs
+private, since they contain filenames, descriptions and potentially thumbnails.
 
-**Keywords** — the searchable part. `PhotoCuller:Keep`, `CullerConfidence:0.90`,
-`CullerIssues:soft focus, motion blur`, `CullerSuggestedRating:5`, plus
-`CullerBurst:best-of-6` and `CullerDuplicate:<file>` where they apply, alongside the AI
-keywords and everything that was already there.
+## People Archive
 
-**Description** — the plain sentence, in `metadata.Description` (ON1) or
-`dc:description` (XMP). Pending tagging leaves the existing description and descriptive keywords intact.
+After installing the face models:
 
-**The full analysis** — verdict, confidence, sharpness/exposure/framing categories, all
-four scores, the measured sharpness and the model's reasoning. In ON1 that is a JSON
-block at `metadata.PhotoCullerAnalysis`. XMP has no equivalent free-form slot, so it
-goes two places: a `photoculler:` namespace holding each field separately, and a
-readable one-line summary in `photoshop:Instructions`, which is a field Lightroom,
-Bridge and ON1 actually display.
+```sh
+python people.py scan ~/Pictures/TestShoot
+python people.py review
+```
 
-**Star ratings are left alone** unless you pass `--suggest-ratings`, and even then only
-empty ones are filled. The culler's opinion is always available as the
-`CullerSuggestedRating` keyword regardless.
+The default database is in `~/Library/Application Support/PhotoCuller/`.
+A fresh installation uses `people.sqlite3` unless `people_archive.sqlite3`
+already exists. Use `--db /path/to/people.sqlite3` **before** the subcommand
+to select a catalogue explicitly. Use the same database for later scans.
 
-The CSV also includes the subject, burst role, source fingerprint and the path and
-fingerprint of a verified duplicate target when available.
+- **Unnamed:** browse and verify anonymous face groups. Filter by minimum
+  appearances (slider or typed number). Adjust similarity from 0 to 1 for
+  reversible preview grouping; the grid updates after releasing the slider.
+- **People:** browse confirmed names across folders.
+- **Matches:** find additional candidates using previously confirmed examples.
+  Reject incorrect suggestions; names are never assigned automatically.
+- **Select all:** selects the current group, including other pages. Uncheck
+  incorrect matches before naming. Confirmed faces leave the Unnamed queue.
+- **Scan another folder:** extend the same catalogue without Qwen inference.
 
-## Notes on your photo app
+Naming or clearing names queues a durable metadata update. The app writes XMP
+and existing ON1 sidecars, preserving unrelated metadata. A failed sidecar write
+can be retried without losing the name. Use Sync ON1 keywords or Sync XMP keywords
+to republish explicitly to a folder. Search for `CullerPerson:Name` in your photo
+application, not its proprietary facial-recognition panel.
 
-**ON1**: browse the folder in ON1 once before running the culler — it only updates `.on1`
-files ON1 has already created, rather than inventing sidecars that could confuse the
-catalogue. Restart ON1 afterwards to see the keywords.
+Similarity is **not** an identity probability. Broad groups can contain different
+people, particularly children and relatives. At 1, nearly all groups may be
+singletons; set minimum appearances to 1 to see them. Live regrouping currently
+supports up to 5,000 unnamed observations, not a 100,000-photo indexed catalogue.
+See [PEOPLE.md](PEOPLE.md).
 
-**Everything else** uses `photo.xmp` by default for a single unambiguous owner.
-An existing extension-qualified sidecar is used when ownership is clear. Use
-`--qualified-xmp` to create `photo.NEF.xmp` and `photo.JPG.xmp` for a same-stem
-pair in catalogues that support those names. A shared or competing existing XMP
-is reported for manual resolution.
+## ON1 Photo RAW
 
-Either way, search for `PhotoCuller:Review` to work through the uncertain frames, or
-`PhotoCuller:Delete` to see the rejects. Those files are still sitting exactly where
-they were — removing any of them is a decision you make in your own catalogue.
+```sh
+python on1_plugin/install.py --python "$PWD/.venv/bin/python"
+```
+
+This creates `~/Applications/PhotoCuller.app`. In ON1 Browse, select photographs,
+right-click **Send to > Send to Other Application...**, then select PhotoCuller.
+This is an external review app, not an official ON1 SDK plugin.
+
+The review window shows a preview, verdict, reasoning, editable descriptions and
+keywords, and checkboxes for publication. Existing captions are preserved unless
+you opt to replace them; stars are disabled by default. Choose .on1, .xmp or both,
+then **Write metadata**. Unticked images are skipped.
+
+ON1 may send a rendered copy; verify the exact target in the selection dialog.
+Browse the original folder first so ON1 has created its sidecars. Close other
+editors before writing and restart/refresh ON1 to reload metadata. If the
+checkout is in a protected macOS folder, rebuild the bundle after updates
+(`--force`); the installer may use a fallback source copy.
+
+## What appears in your catalogue
+
+| Example keyword | Meaning |
+| --- | --- |
+| `PhotoCuller:Keep` | Suggested usable photograph |
+| `PhotoCuller:Review` | Uncertain, alternate or needs attention |
+| `PhotoCuller:Delete` | Suggested rejection; never a file operation |
+| `CullerConfidence:0.75` | Heuristic decision score, not a probability |
+| `CullerSuggestedRating:4` | Suggested rating, not necessarily actual stars |
+| `CullerBurst:best-of-2` | Technically preferred frame in a sequence |
+| `CullerDuplicate:<filename>` | Suggested near-duplicate target |
+| `CullerPerson:Example Person` | Photographer-confirmed identity |
+
+The writers also support descriptive keywords, captions and a detailed analysis
+block. Existing user metadata is preserved by default; deliberate override
+options can replace descriptive fields. The reserved People namespace is
+independent of quality metadata. XMP supports existing RDF Bag and Seq keyword
+containers; ambiguous owners, competing sidecars and unsupported structures
+are refused rather than overwritten.
+
+## Hardware and quality: realistic expectations
+
+Recommended starting points, not minimum guaranteed specifications:
+
+| Unified memory | Start with |
+| --- | --- |
+| 8 GB | CPU-only fast mode; People scan on small folders |
+| 16 GB | 8B vision model with one worker, if memory permits; otherwise fast mode |
+| 24 GB | 8B, one worker; avoid running other large models simultaneously |
+| 32 GB | 8B first; cautiously trial 30B if there is enough headroom |
+| 48–64 GB+ | 30B is the best-tested model for this project |
+
+The completed 690-photo run on an M4 Max / 64 GB took about 2 h 56 min
+with 30B, tagging and eye-focus analysis. The corrected report contained 421 Keep,
+269 Review and no Delete labels. This is a throughput observation, not accuracy.
+
+On 50 held-out real photographs the newer pipeline agreed with a separate
+AI-assisted visual reference on 37/50 decisions (74%); the previous pipeline
+agreed on 36/50. Neither reference is objective ground truth. Critical eye focus,
+exposure, expressions and face groups still require human review. See
+[PERFORMANCE.md](PERFORMANCE.md) for the full context and thermal findings.
+
+Long inference runs can heat up a Mac and throttle the GPU. Use a single model
+worker, keep cooling vents clear and monitor memory pressure and sustained speed.
+Fan control is **not** automated by Photo Culler. Smaller and fanless machines
+have not been benchmarked by this project.
+
+## Safety and privacy
+
+No original photo bytes are edited by the analysis or sidecar workflows. Keep
+backups anyway. Sidecar updates affect your catalogue, and an incorrect name
+or suggestion can be published if you approve the wrong face.
+
+The default Ollama connection is loopback-only; remote CLI inference requires
+explicit `--allow-remote`. Install models from trusted sources; downloads need
+internet access, while inference can run offline after setup. Disable cloud
+features in your Ollama configuration when local-only processing is required.
+Face crops, embeddings, names, file paths, descriptions, reports and logs are
+private data. Do not upload databases or personal run artifacts to GitHub.
+Do not use the People catalogue for identifying strangers or surveillance.
+
+## Development
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+python eval_harness.py ~/Pictures/CuratedTestSet --count 10 --with-tags
+```
+
+The offline test suite checks decisions, formats, metadata safety, checkpoints,
+matching and grouping. The evaluation harness creates temporary synthetic
+defects; it is not a substitute for independent real-photo evaluation.
+
+Core implementation: `batch.py`, `vision.py`, `decision.py`, `extractor.py`,
+`grouping.py`, `sidecars.py`. Archive orchestration: `archive_run.py`,
+`archive_store.py`, `regroup_archive.py`. People: `people.py`,
+`people_archive.py`, `people_preview.py`, `people_ui.py`.
+Interactive ON1 application: `on1_plugin/`.
 
 ## Licence
 
-MIT.
-
-### Film scans and optional camera EXIF
-
-The accurate analysis uses photographic settings when available as context
-for depth of field, motion and noise, not as evidence of a defect. Scanned
-film and files without EXIF follow the same visual checks. To exclude the
-copy camera's EXIF when digitizing negatives or slides, run the CLI with
-`--ignore-exif`. ExifTool is optional for more complete RAW capture settings.
-Original photographs and their metadata are never modified by the archive run.
-
-The EXIF-aware analysis also computes approximate optical context (crop
-factor, equivalent DOF aperture, hyperfocal distance and near/far DOF where
-focus distance is known). It uses a conventional viewing sharpness criterion,
-not a measurement of pixel sharpness. No focus distance is guessed. Signed
-exposure compensation informs visual assessment but never establishes a defect.
-
-### Large archive runs
-
-Use `archive_run.py --output` for disk-backed quality analysis with one-image CPU
-lookahead. Use `--no-prefetch` for sequential operation. Reuse the same arguments
-and checkpoint to resume. Quality results and missing tags are tracked independently,
-so a failed tagging pass can resume without repeating quality analysis. Experimental
-`--eye-focus` records whether geometry is available and can revisit affected jobs.
-
-Analysis version 8 binds checkpoints and JSON cache entries to the source file version
-and analysis settings. Accurate runs also verify the model digest and Ollama version.
-Older JSON cache entries are ignored. Older archive databases remain available as
-historical results. Use the automatically named checkpoint or choose a new `--run-db`
-to reanalyse them. `--runtime-host` can reuse the configured checkpoint identity when
-both loopback endpoints report the same digest and Ollama version.
-
-The default exposure policy keeps most severe exposures in Review. Near-blank RAW
-previews also require Review, and low sharpness measurements no longer corroborate
-blur-based Delete verdicts. The remaining Delete cases require a near-blank rendered
-photo with a matching defect report. Originals stay in place.
-
-Burst grouping requires capture-time provenance and visual similarity. If only a
-filesystem or non-capture EXIF timestamp is available, grouping requires identical
-decoded RGB pixels. Archive export limits each group to 256 frames, so a longer burst
-can have multiple winners. HTML reports and saved thumbnails are optional
-(`--html-report` and `--report-thumbnails`). The default free-space reserve remains
-10 GiB (`--min-free-gib`).
+The project has previously been described as MIT-licensed. A standalone licence
+file is not currently included. Third-party model weights and dependencies retain
+their own licences.

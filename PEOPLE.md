@@ -9,11 +9,11 @@ only to explicitly selected faces, not inferred or automatically propagated.
 Groups may be wrong, especially for children, relatives and small faces.
 Eye detail is a diagnostic only, not a closed-eye or critical-focus classifier.
 
-Run with /opt/homebrew/bin/python3.11 from the project directory:
+Install the dependencies and verified model weights using [INSTALL.md](INSTALL.md). Activate the virtual environment and run from the project directory:
 
-    python3.11 people.py scan /path/to/photos
-    python3.11 people.py stats
-    python3.11 people.py review
+    python people.py scan /path/to/photos
+    python people.py stats
+    python people.py review
 
 Review a suggested group, select the faces you have verified, and enter a name.
 Split or merge suggested groups manually; the original photos are never changed.
@@ -22,7 +22,7 @@ confirmed names to XMP or ON1 sidecars; suggestions are never published.
 
 For a complete report-only archive run:
 
-    python3.11 archive_run.py /path/to/photos --output /path/to/photos/cull_runs/archive
+    python archive_run.py /path/to/photos --output /path/to/photos/cull_runs/archive
 
 The scanner resumes from the local face database. The archive keeps a separate v9
 quality database with per-photo commits and validated model stages. Use the same
@@ -39,15 +39,16 @@ for the additive People schema migration and archive version change.
 
 ## Persistent People Archive
 
-On this Mac, the permanent catalogue is now
-`~/Library/Application Support/PhotoCuller/people_archive.sqlite3`.
-The original per-run databases remain unchanged. The default CLI and People
-manager use the permanent database when it exists; explicit `--db` still
-selects a different catalogue.
+The default catalogue lives under `~/Library/Application Support/PhotoCuller/`.
+A fresh installation uses `people.sqlite3`; if `people_archive.sqlite3` already
+exists, that database is the default instead. To choose a permanent catalogue
+explicitly, pass `--db /path/to/people_archive.sqlite3` before the People
+subcommand, or use the archive runner's `--db` option. Reuse that same database
+for subsequent scans and reviews.
 
-Double-click **People Archive.command** in your home Applications folder, or run:
+If you created the optional **People Archive.command** launcher in the [installation guide](INSTALL.md), double-click it, or run:
 
-    /opt/homebrew/bin/python3.11 people.py review
+    /opt/homebrew/bin/python people.py review
 
 - **Groups:** browse anonymous face clusters; explicitly select verified faces
   and name them. Split or merge suggested groups without assigning new names.
@@ -69,9 +70,9 @@ Double-click **People Archive.command** in your home Applications folder, or run
 
 CLI equivalents:
 
-    python3.11 people.py scan /path/to/another/folder
-    python3.11 people.py export /path/to/new/people-keywords.csv
-    python3.11 people.py publish /path/to/photos --style xmp --confirm
+    python people.py scan /path/to/another/folder
+    python people.py export /path/to/new/people-keywords.csv
+    python people.py publish /path/to/photos --style xmp --confirm
 
 Never share the catalogue inadvertently: it contains private face crops and
 biometric embeddings. Suggestions exclude historical or incompatible embeddings.
@@ -84,7 +85,7 @@ at 100,000 photos have not yet been validated.
 
 The Groups view hides one-off anonymous faces by default. Change Minimum
 appearances to 1 to see them again, or 5/10/20 to concentrate on recurring
-subjects. Confirmed groups are always shown. These are counts of face
+subjects. Fully confirmed groups are hidden in Unnamed and remain visible in People. These are counts of face
 observations, not independent visits or unique people.
 
 Consolidate similar groups merges anonymous groups using existing embeddings,
@@ -102,15 +103,22 @@ large-archive indexed consolidation remains future work.
 
 The Unnamed view shows only faces awaiting confirmation. A completed group leaves
 that view; partially named groups retain only the unconfirmed faces. Confirmed
-faces remain in People. The appearances slider (1–50) filters groups by their
-original number of observations. Set it to 1 to recover hidden one-offs.
+faces remain in People. The appearances slider and numeric entry filter groups by observation count.
+Saved groups use the original group size; temporary preview groups use their
+unnamed face count. Type a positive integer above 50 if needed. Set it to 1
+to recover hidden one-offs. Scroll the face grid or use the page controls.
+Select all selects the entire current group, not only the current page;
+uncheck any incorrect matches before confirming.
 
 The similarity slider (0–1) controls the temporary Unnamed grouping preview,
 Find matches, and the consolidation preview. A cutoff near zero produces very
 broad, potentially mixed groups; a cutoff of one requires nearly identical
-embeddings. Scores are cosine similarities, not percentages of confidence. Lower means broader suggestions. It does not silently merge or split
-groups; consolidation requires approval. Raising the cutoff does not undo
-previously accepted merges. Similarity is not an identity probability.
+embeddings. Scores are cosine similarities, not percentages of confidence.
+The temporary grouping is recalculated from unnamed faces when you release
+the slider. It can split or combine preview groups without changing saved
+memberships or confirmed identities. Use Saved groups / Refresh to return to
+stored groups; permanent consolidation is a separate, explicitly approved
+operation. Live preview is limited to 5,000 unnamed observations.
 
 Naming or clearing names in the desktop manager now queues metadata
 synchronization in the same catalogue transaction, then writes the affected XMP

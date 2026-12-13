@@ -1,0 +1,4 @@
+-r requirements_photo.txt
+
+# Offline unit and regression suite.
+pytest>=8.0,<10

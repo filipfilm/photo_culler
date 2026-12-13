@@ -1,123 +1,66 @@
-# Ollama setup
+# Local Ollama setup
 
-The culler talks to a vision model running locally through [Ollama](https://ollama.com).
-Nothing leaves your machine.
+[Installation guide](INSTALL.md) · [Performance and model choices](PERFORMANCE.md)
 
-## 1. Install Ollama
+Ollama serves the vision model locally. Photo Culler uses its HTTP API, defaults
+to localhost:11434, and requires explicit CLI opt-in for off-device image transport.
 
-```bash
-# macOS / Linux
-curl -fsSL https://ollama.com/install.sh | sh
-```
+## Install and test
 
-Windows and a macOS app are available from https://ollama.com. The macOS app starts the
-server automatically; otherwise run `ollama serve`.
+Install and launch the macOS application from [Ollama](https://ollama.com/download/mac).
+If you use the command-line server instead, run `ollama serve` in a separate
+Terminal; do not start a second server on the same port.
 
-## 2. Pull a vision model
+Choose one vision-capable instruct model:
 
-The model **must** have a vision encoder. A text-only model cannot see the photograph
-and will invent its answers.
-
-```bash
-ollama pull qwen3-vl:30b-a3b-instruct   # 20 GB - best tested, needs ~32 GB RAM
-ollama pull qwen3-vl:8b-instruct        #  6 GB - faster, larger Review pile
-```
-
-Leave `model.name` blank in `config.yaml` and the culler picks the best installed model
-on its own.
-
-## 3. Verify
-
-```bash
-python vision.py
-```
-
-This sends the model a randomly generated coloured shape and checks it comes back
-correctly described:
-
-```
-INFO - Vision check passed: qwen3-vl:30b-a3b-instruct correctly saw a red triangle
-OK - qwen3-vl:30b-a3b-instruct is reachable and can see images.
-```
-
-The same check runs at the start of every culling run. If it fails, the run stops rather
-than producing scores for photographs nothing looked at.
-
-To test a specific model:
-
-```bash
+```sh
+ollama pull qwen3-vl:8b-instruct
 python vision.py qwen3-vl:8b-instruct
 ```
 
-## Which model
+On a suitably equipped machine the best-tested alternative is:
 
-Measured on a Mac Studio M4 Max / 64 GB against 32 images with known ground truth. See
-the README for the full table.
-
-| Model | Size | False deletes | Caught | Speed |
-|---|---|---|---|---|
-| `qwen3-vl:4b-instruct` | 3.3 GB | 0/8 | 3/24 | 3.9 s |
-| `qwen3-vl:8b-instruct` | 6.1 GB | 0/8 | 12/24 | 6.3 s |
-| **`qwen3-vl:30b-a3b-instruct`** | 20 GB | **0/8** | **24/24** | **5.0 s** |
-| `gemma4:31b` | 19 GB | 1/8 | 17/24 | 14.5 s |
-
-`qwen3-vl:30b-a3b-instruct` is a mixture-of-experts model: 30B parameters stored, about
-3B active per token. That is why it beats a dense 31B model on quality *and* runs three
-times faster.
-
-Rough memory guidance: allow the model's file size plus a few GB. A 20 GB model is
-comfortable on 32 GB and easy on 64 GB.
-
-## Going faster
-
-One Ollama server handles concurrent requests; the multiple-servers-on-different-ports
-approach an earlier version of this project recommended was never necessary and is not
-supported by the `ollama serve` flags it suggested.
-
-```bash
-OLLAMA_NUM_PARALLEL=4 ollama serve
-python culler_universal.py ~/Photos/Shoot --workers 4
+```sh
+ollama pull qwen3-vl:30b-a3b-instruct
+python vision.py qwen3-vl:30b-a3b-instruct
 ```
 
-Other levers:
+The self-test sends a generated image to the model. It confirms the service can
+see images; it does not validate culling accuracy. Explicitly choosing a model
+avoids automatic selection of a larger model than intended. Set the model in
+config.yaml, or pass --model on supported commands.
 
-```bash
---no-tags                        # skip descriptions/keywords, roughly twice as fast
---cache-dir ~/.cache/photo_culler  # re-runs only analyse what changed
---fast                           # no model at all, ~0.2 s/photo, never deletes
+## Keep resource use predictable
+
+Start with one worker and the default 8,192-token context. One model request can
+keep the GPU busy already. If launching your own local server, you can restrict
+parallel slots and disable cloud functionality:
+
+```sh
+OLLAMA_NUM_PARALLEL=1 OLLAMA_NO_CLOUD=1 ollama serve
 ```
+
+Use this only after stopping any existing server that occupies the same port.
+For the macOS app consult [Ollama's documentation](https://docs.ollama.com/) for
+version-specific server environment configuration. A 20 GB model file needs
+more than 20 GB of system memory in operation. See the [performance guide](PERFORMANCE.md)
+for smaller Macs, swapping, thermal throttling and the actual tested results.
 
 ## Troubleshooting
 
-**"Cannot reach Ollama"** — start it with `ollama serve`, then check
-`curl http://localhost:11434/api/tags`.
+| Symptom | Action |
+| --- | --- |
+| Cannot reach Ollama | Check `curl http://localhost:11434/api/tags` and launch the server |
+| No vision model found | Pull a vision-capable instruct model explicitly |
+| Cannot see images | Use a compatible model; leave the vision check enabled |
+| Slow / memory pressure | Use one worker, lower the model size, close other model processes |
+| Heat or falling GPU clock | Pause, cool, resume; do not bypass thermal safeguards |
+| Weak quality | Validate against your own sample; smaller models can approve unusable frames |
 
-**"No vision-capable model found"** — pull one of the models above. The culler will not
-download a 20 GB model behind your back.
+For CPU-only operation use the folder CLI's --fast option. It does not require
+Ollama and does not provide equivalent AI descriptions or subject-aware culling.
 
-**"Model X cannot see images"** — the model has no vision encoder. The error names what
-the test image was and what the model claimed to see. Pick a `qwen3-vl` or `gemma4`
-build.
-
-**"Multimodal data provided, but model does not support multimodal requests"** — same
-cause, reported by Ollama itself. Some Ollama versions raise this; others quietly ignore
-the image, which is exactly why the startup check exists.
-
-**Everything lands in Review** — expected with a small model. Deleting needs two
-independent witnesses, and a weak model rarely provides a confident first one. Move up
-to `qwen3-vl:30b-a3b-instruct`.
-
-## Custom host
-
-```python
-from vision import OllamaVisionAnalyzer
-
-analyzer = OllamaVisionAnalyzer(
-    model="qwen3-vl:30b-a3b-instruct",
-    host="http://192.168.1.100:11434",
-)
-```
-
-Or set `model.host` in `config.yaml`, or pass `--host`.
-
-Prompts and JSON schemas live at the top of `vision.py`.
+Remote Ollama is deliberately disabled by default. A remote host in config.yaml
+or --host requires --allow-remote for supported CLI runs; this explicitly sends
+photo pixels to another machine. The ON1 review plugin uses local inference.
+Do not expose an unauthenticated Ollama server to the public internet.

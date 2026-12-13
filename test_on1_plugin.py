@@ -196,3 +196,11 @@ def test_the_xmp_still_parses_with_everything_switched_off(tmp_path):
         ),
     )
     ET.parse(photo.with_suffix(".xmp"))
+
+
+def test_installer_probe_works_in_clean_python_subprocess(monkeypatch):
+    """importlib.util isn't imported implicitly in a clean virtual environment."""
+    import sys
+    from on1_plugin import install
+    monkeypatch.setattr(install, "REQUIRED_MODULES", ["json", "sqlite3", "photoculler_nonexistent_module"])
+    assert install.check_interpreter(sys.executable) == ["photoculler_nonexistent_module"]

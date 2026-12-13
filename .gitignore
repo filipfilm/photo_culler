@@ -8,3 +8,17 @@ venv/
 *.csv
 cull_runs/
 .photo_culler_config/
+
+# Local catalogues, biometric data, logs and model weights
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.onnx
+*.log
+*.jsonl

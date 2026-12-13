@@ -43,7 +43,7 @@ def run(db):
                             orient="horizontal",showvalue=True,length=245)
     minimum_slider.pack(fill="x")
     ttk.Label(filters,text="Similarity cutoff (not a probability)").pack(anchor="w")
-    similarity_slider=tk.Scale(filters,variable=similarity,from_=.40,to=.85,resolution=.01,
+    similarity_slider=tk.Scale(filters,variable=similarity,from_=0.,to=1.,resolution=.01,
                                orient="horizontal",showvalue=True,length=245)
     similarity_slider.pack(fill="x")
     ttk.Label(filters,text="Lower = broader groups; higher = stricter. Preview only.",wraplength=245).pack(anchor="w")
@@ -59,7 +59,10 @@ def run(db):
     grid=ttk.Frame(canvas)
     window=canvas.create_window(0,0,window=grid,anchor="nw")
     grid.bind("<Configure>",lambda _:canvas.configure(scrollregion=canvas.bbox("all")))
-    canvas.bind("<Configure>",lambda e:canvas.itemconfigure(window,width=e.width))
+    def resize_grid(event):
+        if event.width>1 and int(float(canvas.itemcget(window,"width")))!=event.width:
+            canvas.itemconfigure(window,width=event.width)
+    canvas.bind("<Configure>",resize_grid)
 
     def wheel(event):
         # Tk on macOS reports small deltas, including trackpad gestures.
@@ -81,13 +84,14 @@ def run(db):
     ttk.Label(nav,text="Person:").pack(side="left")
     combo=ttk.Combobox(nav,textvariable=name,width=24);combo.pack(side="left",padx=4)
     state={"items":[],"faces":[],"page":0,"selected":set(),"images":[],"target":None,
-           "suggestions":[],"busy":False,"preview":None}
+           "suggestions":[],"busy":False,"preview":None,"preview_cutoff":None}
     buttons=[]
     messages=queue.Queue()
     status=ttk.Label(right,text="Ready",wraplength=850);status.pack(side="bottom",fill="x",pady=6)
 
     def set_busy(value):
-        state["busy"]=value
+        # Keep callbacks suppressed while Tk reconfigures scale widgets.
+        state["busy"]=True
         for button in buttons:button.configure(state="disabled" if value else "normal")
         listing.configure(state="disabled" if value else "normal")
         combo.configure(state="disabled" if value else "normal")
@@ -95,6 +99,7 @@ def run(db):
         minimum_entry.configure(state="disabled" if value else "normal")
         minimum_apply.configure(state="disabled" if value else "normal")
         similarity_slider.configure(state="disabled" if value else "normal")
+        state["busy"]=value
 
     def refresh(*_,reset=False):
         if state["busy"]:return
@@ -119,11 +124,20 @@ def run(db):
                        for gid,label,n,confirmed in visible]
         else:
             items=[(label,f"{label} • {faces} faces / {photos} photos") for label,faces,photos in identities]
-        state["items"]=[row for row in items if not q or q in row[1].casefold()]
-        listing.delete(0,"end")
-        for _,label in state["items"]:listing.insert("end",label)
+        new_items=[row for row in items if not q or q in row[1].casefold()]
+        if new_items!=state["items"]:
+            state["items"]=new_items
+            listing.delete(0,"end")
+            for _,label in new_items:listing.insert("end",label)
         if reset:
+            listing.selection_clear(0,"end")
             state.update(target=None,page=0,selected=set(),suggestions=[]);render()
+        elif mode.get()=="groups":
+            target=state["target"]
+            selected_index=next((i for i,(key,_) in enumerate(new_items) if key==target),None)
+            if selected_index is not None and listing.curselection()!=(selected_index,):
+                listing.selection_clear(0,"end")
+                listing.selection_set(selected_index)
 
     def visible_rows():
         target=state["target"];start=PAGE*state["page"]
@@ -185,14 +199,16 @@ def run(db):
 
     def choose(_=None):
         idx=listing.curselection()
-        if not idx or state["busy"]:return
+        if not idx or state["busy"] or idx[0]>=len(state["items"]):return
         target=state["items"][idx[0]][0]
+        if target==state["target"]:return
         if mode.get()=="suggestions":
             name.set(target);suggest(target);return
         state.update(target=target,page=0,selected=set());render()
         if mode.get()=="people":name.set(target)
 
     def change_mode():
+        cancel_similarity_timer()
         refresh(reset=True)
 
     def page(delta):
@@ -334,7 +350,9 @@ def run(db):
         work("Scanning faces locally. Existing current observations are reused…",lambda:scan(folder,db),done)
 
     def saved_groups():
+        cancel_similarity_timer()
         state["preview"]=None
+        state["preview_cutoff"]=None
         mode.set("groups")
         refresh(reset=True)
         status.config(text="Showing saved groups.")
@@ -342,6 +360,14 @@ def run(db):
     def preview_similarity():
         if state["busy"]:return
         cutoff=round(float(similarity.get()),2)
+        if state["preview"] is not None and state["preview_cutoff"]==cutoff:return
+        target=state["target"]
+        if target is None:
+            previous_ids=set()
+        elif state["preview"] is not None:
+            previous_ids=set(state["preview"].get(target,()))
+        else:
+            previous_ids=set(cat.available_ids(target))
         def calculate():
             from people_preview import preview_groups
             worker=PeopleArchive(db)
@@ -349,8 +375,20 @@ def run(db):
             finally:worker.db.close()
         def done(groups):
             state["preview"]={i+1:g for i,g in enumerate(groups)}
+            state["preview_cutoff"]=cutoff
             mode.set("groups")
-            refresh(reset=True)
+            # Pick the visible group with greatest overlap with the old group.
+            # Do not silently carry checked faces into a new group.
+            state.update(target=None,page=0,selected=set(),suggestions=[])
+            refresh()
+            visible=[key for key,_ in state["items"]]
+            if visible:
+                best=max(visible,key=lambda k:len(previous_ids.intersection(state["preview"][k])))
+                state["target"]=best
+                idx=visible.index(best)
+                listing.selection_clear(0,"end")
+                listing.selection_set(idx);listing.activate(idx);listing.see(idx)
+            render()
             status.config(text=f"Similarity {cutoff:.2f}: {len(groups)} temporary groups. Saved groups and confirmed names unchanged.")
         work("Updating similarity preview…",calculate,done)
 
@@ -396,9 +434,21 @@ def run(db):
         button(left,label,cb)
     viewport.pack(fill="both",expand=True)
     listing.bind("<<ListboxSelect>>",choose);search.trace_add("write",refresh)
+    last_minimum=minimum.get()
     def occurrence_changed(*_):
-        minimum_text.set(str(minimum.get()))
-        if not state["busy"] and mode.get()=="groups":refresh(reset=True)
+        nonlocal last_minimum
+        value=minimum.get()
+        if value==last_minimum:return
+        last_minimum=value
+        minimum_text.set(str(value))
+        if not state["busy"] and mode.get()=="groups":
+            refresh()
+            visible=[key for key,_ in state["items"]]
+            if state["target"] not in visible:
+                state.update(target=visible[0] if visible else None,page=0,selected=set())
+                listing.selection_clear(0,"end")
+                if visible:listing.selection_set(0)
+                render()
     minimum.trace_add("write",occurrence_changed)
     def commit_minimum(event=None):
         if state["busy"]:return
@@ -419,18 +469,47 @@ def run(db):
     minimum_entry.bind("<Return>",commit_minimum)
     minimum_entry.bind("<FocusOut>",commit_minimum)
     similarity_timer=None
-    def similarity_changed(*_):
+    dragging_similarity=False
+    last_similarity=round(float(similarity.get()),2)
+
+    def cancel_similarity_timer():
         nonlocal similarity_timer
-        if state["busy"]:return
-        if similarity_timer is not None:root.after_cancel(similarity_timer)
+        if similarity_timer is not None:
+            root.after_cancel(similarity_timer)
+            similarity_timer=None
+
+    def schedule_similarity():
+        nonlocal similarity_timer
+        cancel_similarity_timer()
+        if state["busy"] or dragging_similarity:return
         def update():
             nonlocal similarity_timer
             similarity_timer=None
-            if state["busy"]:return
+            if state["busy"] or dragging_similarity:return
             if mode.get()=="groups":preview_similarity()
             elif mode.get()=="suggestions" and state["target"]:suggest(state["target"])
         similarity_timer=root.after(250,update)
+
+    def similarity_changed(*_):
+        nonlocal last_similarity
+        value=round(float(similarity.get()),2)
+        if value==last_similarity:return
+        last_similarity=value
+        schedule_similarity()
+
+    def slider_press(_):
+        nonlocal dragging_similarity
+        dragging_similarity=True
+        cancel_similarity_timer()
+
+    def slider_release(_):
+        nonlocal dragging_similarity
+        dragging_similarity=False
+        schedule_similarity()
+
     similarity.trace_add("write",similarity_changed)
+    similarity_slider.bind("<ButtonPress-1>",slider_press,add="+")
+    similarity_slider.bind("<ButtonRelease-1>",slider_release,add="+")
     def close():
         if state["busy"] and not messagebox.askyesno("Operation running","Close the window? A scan can be resumed later.",parent=root):return
         cat.db.close();root.destroy()

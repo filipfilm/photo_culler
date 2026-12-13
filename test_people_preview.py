@@ -24,3 +24,21 @@ def test_preview_never_merges_cooccurring_faces(tmp_path):
     assert sorted(map(len,groups))==[1,2]
     assert all(not set(ids).issubset(g) for g in groups)
     c.db.close()
+
+
+def test_full_similarity_range(tmp_path):
+    import pytest
+    c=PeopleArchive(tmp_path/"p.db")
+    p,a=add(c,tmp_path,"a.jpg",[V[0]])
+    q,b=add(c,tmp_path,"b.jpg",[V[1]])
+    assert preview_groups(c,0)==[a+b]
+    assert preview_groups(c,1)==[a,b]
+    assert c.consolidate(similarity=0)["after_groups"]==1
+    assert c.consolidate(similarity=1)["after_groups"]==2
+    for value in (-.01,1.01,float("nan")):
+        with pytest.raises(ValueError):
+            preview_groups(c,value)
+        with pytest.raises(ValueError):
+            c.consolidate(similarity=value)
+    assert c.summary()["confirmed_faces"]==0
+    c.db.close()

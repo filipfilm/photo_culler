@@ -105,8 +105,10 @@ that view; partially named groups retain only the unconfirmed faces. Confirmed
 faces remain in People. The appearances slider (1–50) filters groups by their
 original number of observations. Set it to 1 to recover hidden one-offs.
 
-The similarity slider (0.40–0.85) controls Find matches and the consolidation
-preview. Lower means broader suggestions. It does not silently merge or split
+The similarity slider (0–1) controls the temporary Unnamed grouping preview,
+Find matches, and the consolidation preview. A cutoff near zero produces very
+broad, potentially mixed groups; a cutoff of one requires nearly identical
+embeddings. Scores are cosine similarities, not percentages of confidence. Lower means broader suggestions. It does not silently merge or split
 groups; consolidation requires approval. Raising the cutoff does not undo
 previously accepted merges. Similarity is not an identity probability.
 

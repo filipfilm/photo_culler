@@ -9,8 +9,8 @@ MAX_FACES=5000
 def preview_groups(cat, cutoff):
     """Return anonymous face-ID clusters with average-link and pair-floor checks."""
     cutoff=float(cutoff)
-    if not .40 <= cutoff <= .85:
-        raise ValueError("Similarity cutoff must be between 0.40 and 0.85")
+    if not 0. <= cutoff <= 1.:
+        raise ValueError("Similarity cutoff must be between 0 and 1")
     rows=cat.db.execute("""SELECT f.id,f.photo_id,f.feature,p.path,p.source_fingerprint,p.version
         FROM faces f JOIN photos p ON p.id=f.photo_id WHERE f.confirmed_name IS NULL ORDER BY f.id""").fetchmany(MAX_FACES+1)
     if len(rows)>MAX_FACES:
@@ -28,7 +28,7 @@ def preview_groups(cat, cutoff):
     n=len(ids)
     if n==0:return invalid
     mat=np.stack(vectors)
-    avg=mat@mat.T
+    avg=np.clip(mat@mat.T,-1.,1.)
     low=avg.copy()
     floor=cutoff-.20
     a,b=np.where(np.triu(avg>=cutoff,1))

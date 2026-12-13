@@ -17,8 +17,8 @@ def consolidate(cat, profile="balanced", *, apply=False, similarity=None):
         raise ValueError("Unknown consolidation profile")
     threshold,floor=PROFILES[profile]
     if similarity is not None:
-        if type(similarity) not in (int,float) or not .40 <= similarity <= .85:
-            raise ValueError("Similarity must be between 0.40 and 0.85")
+        if type(similarity) not in (int,float) or not 0. <= similarity <= 1.:
+            raise ValueError("Similarity must be between 0 and 1")
         threshold=float(similarity)
         floor=round(threshold-.20,4)
         profile=f"custom:{threshold:.2f}"

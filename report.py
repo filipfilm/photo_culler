@@ -20,7 +20,7 @@ from pathlib import Path
 import csv
 import hashlib
 import sys
-from itertools import islice
+from collections import Counter
 from urllib.parse import quote
 
 import click
@@ -28,9 +28,11 @@ from tqdm import tqdm
 
 try:
     from .extractor import RawThumbnailExtractor
+    from .provenance import source_matches
     from .safe_output import atomic_output, output_state, reject_alias
 except ImportError:
     from extractor import RawThumbnailExtractor
+    from provenance import source_matches
     from safe_output import atomic_output, output_state, reject_alias
 
 THUMB_EDGE = 360
@@ -74,26 +76,34 @@ def find_csv(target: Path) -> Path:
     return candidates[-1]
 
 
-def thumb_name(filepath: str) -> str:
-    return hashlib.md5(filepath.encode()).hexdigest() + ".jpg"
+def thumb_name(filepath: str, fingerprint: str = "") -> str:
+    return hashlib.sha256(f"thumb-v2:{fingerprint}:{filepath}".encode()).hexdigest() + ".jpg"
 
 
 def build_thumbs(rows, thumbs_dir: Path, workers: int = 8):
+    if thumbs_dir.is_symlink():
+        raise ValueError(f"Thumbnail output directory is a symlink: {thumbs_dir}")
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    extractor = RawThumbnailExtractor()
+    extractor = RawThumbnailExtractor(enrich_exif=False)
 
     def one(row):
         source = Path(row["filepath"])
-        destination = thumbs_dir / thumb_name(row["filepath"])
-        if destination.exists() or not source.exists():
+        fingerprint = row.get("source_fingerprint")
+        if not source_matches(source, fingerprint):
+            return
+        destination = thumbs_dir / thumb_name(row["filepath"], fingerprint)
+        reject_alias(destination, source)
+        if output_state(destination, ".jpg") is not None:
             return
         image = extractor.extract(source)
         if image is None:
             return
         image = image.convert("RGB")
         image.thumbnail((THUMB_EDGE, THUMB_EDGE))
-        reject_alias(destination, source)
-        with atomic_output(destination, ".jpg", expected=None, binary=True) as handle:
+        def still_current():
+            if not source_matches(source, fingerprint):
+                raise ValueError(f"Photo changed during thumbnail generation: {source}")
+        with atomic_output(destination, ".jpg", expected=None, binary=True, validate=still_current) as handle:
             image.save(handle, format="JPEG", quality=THUMB_QUALITY)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -102,7 +112,7 @@ def build_thumbs(rows, thumbs_dir: Path, workers: int = 8):
 
 def card(row, thumbs_dir_name: str, big: bool = False) -> str:
     decision = escape(row["decision"].lower())
-    thumb = f"{quote(thumbs_dir_name, safe='')}/{thumb_name(row['filepath'])}"
+    thumb = f"{quote(thumbs_dir_name, safe='')}/{thumb_name(row['filepath'], row.get('source_fingerprint', ''))}"
     issues = escape(row.get("issues", ""))
     subject = escape(row.get("subject", "") or row.get("description", "")[:80])
     tooltip = escape(row.get("description", ""))
@@ -112,19 +122,24 @@ def card(row, thumbs_dir_name: str, big: bool = False) -> str:
         role = "best" if row.get("best_of_burst") == "yes" else "alt"
         burst = f" · burst {role} of {escape(row['burst_size'])}"
 
+    stale = row.get("source_stale", False)
     uri = escape(Path(row["filepath"]).absolute().as_uri())
+    opening = (f'<div class="card {decision}">' if stale else
+               f'<a class="card {decision}" href="{uri}" title="{tooltip}">')
     return (
-        f'<a class="card {decision}" href="{uri}" title="{tooltip}">'
-        + (f'<img src="{escape(thumb)}" loading="lazy" alt="">' if thumbs_dir_name else '')
+        opening
+        + (f'<img src="{escape(thumb)}" loading="lazy" alt="">' if thumbs_dir_name
+           and row.get("source_fingerprint") and not stale else '')
+        + ('<p class="note">Source changed or unavailable</p>' if stale else '')
         + f'<div class="body"><div class="name">{escape(row["filename"])}'
         f' <span style="color:#8a919e">({escape(row["confidence"])}{burst})</span></div>'
         + (f'<div class="issues">{issues}</div>' if issues else "")
         + (f'<div class="subject">{subject}</div>' if subject else "")
-        + "</div></a>"
+        + ("</div></div>" if stale else "</div></a>")
     )
 
 
-def render(rows, thumbs_dir_name: str, csv_path: Path, limited=False) -> str:
+def render(rows, thumbs_dir_name: str, csv_path: Path, limited=False, summary=None) -> str:
     deletes = [r for r in rows if r["decision"] == "Delete"]
     failed = [r for r in rows if r["decision"] == "Failed"]
     keeps = [r for r in rows if r["decision"] == "Keep"]
@@ -136,12 +151,23 @@ def render(rows, thumbs_dir_name: str, csv_path: Path, limited=False) -> str:
 
     sections = [f"""
 <h1>Culling report</h1>
-<p class="note">{escape(str(csv_path))} — click any photo to open the original. {"Limited preview; full results in CSV." if limited else ""}</p>
+<p class="note">{escape(str(csv_path))} · Click an available source to open it. {"Limited preview; full results in CSV." if limited else ""}</p>
 <div class="summary">
   <div>🟢 Keep {len(keeps)}</div><div>🟡 Review {len(review)}
   <span style="color:#8a919e">({len(burst_alts)} burst alternates)</span></div>
   <div>🔴 Delete {len(deletes)}</div><div>⚫ Failed {len(failed)}</div>
 </div>"""]
+
+    if summary is not None:
+        totals = summary["counts"]
+        sections.append(
+            f'<p class="note">Archive totals: {summary["exported"]} CSV rows, '
+            f'{totals.get("Failed", 0)} failed, {totals.get("Pending", 0)} pending quality, '
+            f'{totals.get("Tags pending", 0)} pending tags, '
+            f'{totals.get("Eye geometry pending", 0)} pending eye refresh, '
+            f'{summary["omitted_active"]} active photos omitted from CSV, '
+            f'{max(0, summary["exported"] - len(rows))} CSV rows outside this preview.</p>'
+        )
 
     sections.append(f'<h2>Rejects <span class="count">{len(deletes)}</span></h2>'
                     '<p class="note">Tagged PhotoCuller:Delete. Files untouched — every one '
@@ -175,31 +201,37 @@ def render(rows, thumbs_dir_name: str, csv_path: Path, limited=False) -> str:
             f"<style>{CSS}</style>" + "".join(sections))
 
 
-def generate_report(csv_path: Path, workers: int = 2, thumbnails: bool = False, limit: int = 1000) -> Path:
+def generate_report(csv_path: Path, workers: int = 2, thumbnails: bool = False, limit: int = 1000,
+                    summary=None, *, exclusive=False) -> Path:
     if not 1 <= limit <= 5000:
         raise ValueError("Report limit must be 1–5000")
-    with open(csv_path,newline="",encoding="utf-8") as handle:
-        rows=list(islice(csv.DictReader(handle),limit+1))
-    if not rows:
-        raise click.ClickException(f"{csv_path} contains no results")
-    limited=len(rows)>limit
-    rows=rows[:limit]
-    for row in rows:
-        for field, value in row.items():
-            if value is None:
-                row[field] = ""
-            elif row.get("csv_text_encoding") == "apostrophe-v1" and isinstance(value, str):
-                row[field] = value.removeprefix("'")
-    report_path=csv_path.with_suffix(".html")
-    thumbs_dir=csv_path.parent/(csv_path.stem+"_thumbs")
-    expected = output_state(report_path, ".html")
+    report_path = csv_path.with_suffix(".html")
+    thumbs_dir = csv_path.parent / (csv_path.stem + "_thumbs")
+    expected = None if exclusive else output_state(report_path, ".html")
     reject_alias(report_path, csv_path)
-    for row in rows:
-        reject_alias(report_path, Path(row["filepath"]))
+    rows, counts = [], Counter()
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            for field, value in row.items():
+                if value is None:
+                    row[field] = ""
+                elif row.get("csv_text_encoding") == "apostrophe-v1" and isinstance(value, str):
+                    row[field] = value.removeprefix("'")
+            reject_alias(report_path, Path(row["filepath"]))
+            counts[row["decision"]] += 1
+            if len(rows) < limit:
+                fingerprint = row.get("source_fingerprint")
+                row["source_stale"] = bool(fingerprint and not source_matches(row["filepath"], fingerprint))
+                rows.append(row)
+    total = sum(counts.values())
+    if not total and summary is None:
+        raise click.ClickException(f"{csv_path} contains no results")
+    if summary is None:
+        summary = {"exported": total, "counts": counts, "omitted_active": 0}
     if thumbnails:
-        build_thumbs(rows,thumbs_dir,min(4,max(1,workers)))
-    with atomic_output(report_path, ".html", expected=expected) as handle:
-        handle.write(render(rows,thumbs_dir.name if thumbnails else "",csv_path,limited))
+        build_thumbs(rows, thumbs_dir, min(4, max(1, workers)))
+    with atomic_output(report_path, ".html", expected=expected, recover=True) as handle:
+        handle.write(render(rows, thumbs_dir.name if thumbnails else "", csv_path, total > limit, summary))
     return report_path
 
 

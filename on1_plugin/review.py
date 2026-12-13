@@ -11,7 +11,9 @@ first photograph should be reviewable while the twentieth is still being looked 
 """
 
 from dataclasses import dataclass, field, replace
+from collections import OrderedDict
 from pathlib import Path
+from copy import deepcopy
 from queue import Empty, Queue
 from typing import Callable, Dict, List, Optional
 import threading
@@ -23,11 +25,11 @@ from PIL import Image, ImageTk
 try:
     from ..decision import DELETE, FAILED, KEEP, REVIEW, suggested_rating
     from ..models import CullResult
-    from ..sidecars import WriteOptions, write_sidecar
+    from ..sidecars import WriteOptions, plan_sidecars, write_sidecar
 except ImportError:
     from decision import DELETE, FAILED, KEEP, REVIEW, suggested_rating
     from models import CullResult
-    from sidecars import WriteOptions, write_sidecar
+    from sidecars import WriteOptions, plan_sidecars, write_sidecar
 
 try:
     from .resolve import ResolvedPhoto
@@ -46,15 +48,15 @@ class Entry:
     resolved: ResolvedPhoto
     result: Optional[CullResult] = None
     error: str = ""
-    thumbnail: Optional[ImageTk.PhotoImage] = None
-    thumbnail_requested: bool = False
 
     # Edited text, held here rather than in the widgets so switching photographs does
     # not throw away what you typed.
     keywords_text: str = ""
     description_text: str = ""
     choices: Dict[str, bool] = field(default_factory=dict)
-    rating: int = 0
+    rating: str | int = 0
+    replace_description: bool = False
+    finished: bool = False
 
     @property
     def photo(self) -> Path:
@@ -74,10 +76,47 @@ FIELDS = [
     ("rating", "Star rating (overwrites any existing rating)"),
 ]
 
-# Ratings stay off by default here for the same reason they are opt-in on the command
-# line: a star rating is the photographer's own shorthand and the culler does not get to
-# invent one unasked. Everything else is on, because you asked for it by running this.
+# Proposed captions fill empty slots by default. Overwriting a populated caption is
+# a separate affirmative choice for the selected photograph.
 DEFAULT_CHOICES = {key: key != "rating" for key, _ in FIELDS}
+
+
+def validated_rating(value):
+    text = str(value).strip()
+    if text not in {"0", "1", "2", "3", "4", "5"}:
+        raise ValueError("Enter a whole-number rating from 0 to 5")
+    return int(text)
+
+
+def publish_selection(styles, tasks, stop, progress):
+    """Preflight all chosen paths before publishing any result."""
+    plans, errors = {}, {}
+    paths = [result.filepath for result, _ in tasks]
+    for style in styles:
+        plans[style], errors[style] = plan_sidecars(paths, style)
+
+    written, missing_on1, failed = 0, [], []
+    attempted, total = 0, len(tasks) * len(styles)
+    for result, options in tasks:
+        for style in styles:
+            if stop():
+                return written, missing_on1, failed, total - attempted
+            photo = result.filepath
+            try:
+                if photo in errors[style]:
+                    failed.append(f"{photo.name} ({style}): {errors[style][photo]}")
+                elif write_sidecar(result, style, options=options, destination=plans[style][photo]):
+                    written += 1
+                elif style == "on1" and not photo.with_suffix(".on1").exists():
+                    missing_on1.append(photo.name)
+                else:
+                    failed.append(f"{photo.name} ({style}) could not be updated")
+            except Exception as exc:
+                failed.append(f"{photo.name} ({style}): {exc}")
+            attempted += 1
+            progress(attempted, total)
+    return written, missing_on1, failed, 0
+
 
 
 class ReviewWindow:
@@ -92,7 +131,13 @@ class ReviewWindow:
         self.thumbnail_loader = thumbnail_loader
         self.current: Optional[Entry] = None
         self.analysis_done = False
-        self._thumbnail_queue: "Queue[tuple]" = Queue()
+        self.cancelled = threading.Event()
+        self.cancel_writes = threading.Event()
+        self.writing = False
+        self.done_count = 0
+        self.events = Queue()
+        self.thumbnail_active = False
+        self.thumbnails = OrderedDict()
 
         for entry in entries:
             entry.choices = dict(DEFAULT_CHOICES)
@@ -103,7 +148,36 @@ class ReviewWindow:
 
         self._build_widgets()
         self._populate_list()
-        self.root.after(100, self._drain_thumbnail_queue)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(50, self._drain_events)
+
+    def post(self, callback, *args):
+        if not self.cancelled.is_set():
+            self.events.put((callback, args))
+
+    def _drain_events(self):
+        for _ in range(32):
+            if self.cancelled.is_set():
+                return
+            try:
+                callback, args = self.events.get_nowait()
+            except Empty:
+                break
+            callback(*args)
+        if not self.cancelled.is_set():
+            self.root.after(50, self._drain_events)
+
+    def close(self):
+        self.cancelled.set()
+        self.cancel_writes.set()
+        self.root.destroy()
+
+    def _cancel_clicked(self):
+        if self.writing:
+            self.cancel_writes.set()
+            self.status.config(text="Stopping after the current sidecar")
+        else:
+            self.close()
 
     # ------------------------------------------------------------------ layout
 
@@ -144,7 +218,8 @@ class ReviewWindow:
         self.write_button = ttk.Button(footer, text="Write metadata", command=self._write)
         self.write_button.pack(side="right")
         self.write_button.state(["disabled"])
-        ttk.Button(footer, text="Cancel", command=self.root.destroy).pack(side="right", padx=6)
+        self.cancel_button = ttk.Button(footer, text="Cancel", command=self._cancel_clicked)
+        self.cancel_button.pack(side="right", padx=6)
         ttk.Button(footer, text="Apply these ticks to all", command=self._apply_to_all).pack(
             side="right", padx=6
         )
@@ -165,10 +240,12 @@ class ReviewWindow:
         fields.pack(side="left", fill="both", expand=True)
 
         self.include = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
+        self.include_button = ttk.Checkbutton(
             fields, text="Write metadata for this photograph",
             variable=self.include, command=self._on_include_toggled,
-        ).pack(anchor="w", pady=(0, 6))
+        )
+        self.include_button.pack(anchor="w", pady=(0, 6))
+        self.edit_widgets = [self.include_button]
 
         self.verdict = ttk.Label(fields, text="", wraplength=460, justify="left")
         self.verdict.pack(anchor="w", pady=(0, 10))
@@ -179,16 +256,20 @@ class ReviewWindow:
             self.choice_vars[key] = var
             row = ttk.Frame(fields)
             row.pack(fill="x", anchor="w")
-            ttk.Checkbutton(
+            button = ttk.Checkbutton(
                 row, text=label, variable=var,
                 command=lambda k=key: self._on_choice_toggled(k),
-            ).pack(side="left")
+            )
+            button.pack(side="left")
+            self.edit_widgets.append(button)
             if key == "rating":
-                self.rating_var = tk.IntVar(value=0)
-                ttk.Spinbox(
+                self.rating_var = tk.StringVar(value="0")
+                spinbox = ttk.Spinbox(
                     row, from_=0, to=5, width=3, textvariable=self.rating_var,
                     command=self._commit_current,
-                ).pack(side="left", padx=6)
+                )
+                spinbox.pack(side="left", padx=6)
+                self.edit_widgets.append(spinbox)
 
         ttk.Label(fields, text="Keywords (comma separated)").pack(anchor="w", pady=(10, 2))
         self.keywords_box = tk.Text(fields, height=3, wrap="word")
@@ -197,6 +278,11 @@ class ReviewWindow:
         ttk.Label(fields, text="Description").pack(anchor="w", pady=(10, 2))
         self.description_box = tk.Text(fields, height=4, wrap="word")
         self.description_box.pack(fill="both", expand=True)
+        self.replace_description = tk.BooleanVar(value=False)
+        replace_caption = ttk.Checkbutton(fields, text="Replace the existing caption",
+                                          variable=self.replace_description)
+        replace_caption.pack(anchor="w")
+        self.edit_widgets.extend((self.keywords_box, self.description_box, replace_caption))
 
     # ------------------------------------------------------------------ list
 
@@ -224,21 +310,24 @@ class ReviewWindow:
     def on_result(self, index: int, result: Optional[CullResult], error: str = ""):
         """Called on the main thread as each photograph finishes."""
         entry = self.entries[index]
+        first_result = not entry.finished
         entry.result = result
         entry.error = error
-        entry.choices["_include"] = entry.ready
+        if first_result:
+            self.done_count += 1
+            entry.finished = True
+            entry.choices.setdefault("_include", entry.ready)
 
-        if result is not None:
+        if first_result and result is not None:
             entry.keywords_text = ", ".join(result.metrics.keywords or [])
             entry.description_text = result.metrics.description or ""
             entry.rating = suggested_rating(result.metrics)
 
         self._refresh_row(index)
-        done = sum(1 for e in self.entries if e.result is not None or e.error)
-        self.progress["value"] = done
-        self.status.config(text=f"Analysed {done} of {len(self.entries)}")
+        self.progress["value"] = self.done_count
+        self.status.config(text=f"Analysed {self.done_count} of {len(self.entries)}")
 
-        if self.current is entry or (self.current is None and index == 0):
+        if (first_result and self.current is entry) or (self.current is None and index == 0):
             self._show(entry)
 
     def on_analysis_finished(self, message: str = "", grouped_results=None):
@@ -301,21 +390,22 @@ class ReviewWindow:
     def _commit_current(self):
         """Copy the widgets back into the entry before we show a different photograph."""
         entry = self.current
-        if entry is None:
+        if entry is None or not entry.ready:
             return
         entry.keywords_text = self.keywords_box.get("1.0", "end").strip()
         entry.description_text = self.description_box.get("1.0", "end").strip()
         entry.rating = self.rating_var.get()
+        entry.replace_description = self.replace_description.get()
         entry.choices["_include"] = self.include.get()
         for key, var in self.choice_vars.items():
             entry.choices[key] = var.get()
 
     def _on_choice_toggled(self, key: str):
-        if self.current is not None:
+        if self.current is not None and self.current.ready:
             self.current.choices[key] = self.choice_vars[key].get()
 
     def _on_include_toggled(self):
-        if self.current is not None:
+        if self.current is not None and self.current.ready:
             self.current.choices["_include"] = self.include.get()
             self._refresh_row(self.entries.index(self.current))
 
@@ -345,12 +435,16 @@ class ReviewWindow:
         for key, var in self.choice_vars.items():
             var.set(entry.choices.get(key, DEFAULT_CHOICES[key]))
         self.rating_var.set(entry.rating)
+        self.replace_description.set(entry.replace_description)
 
+        self.keywords_box.config(state="normal")
+        self.description_box.config(state="normal")
         self.keywords_box.delete("1.0", "end")
         self.keywords_box.insert("1.0", entry.keywords_text)
         self.description_box.delete("1.0", "end")
         self.description_box.insert("1.0", entry.description_text)
-
+        for widget in self.edit_widgets:
+            widget.config(state="normal" if entry.ready and not self.writing else "disabled")
         self._show_thumbnail(entry)
 
     def _verdict_text(self, result: CullResult) -> str:
@@ -369,6 +463,8 @@ class ReviewWindow:
             lines.append("Focus: " + metrics.focus_reason)
         if metrics.raw_saturated_fraction is not None:
             lines.append(f"RAW saturated sensor sites: {metrics.raw_saturated_fraction:.2%}")
+        if result.tags_pending:
+            lines.append("Description and keywords are pending")
         if result.group_size > 1:
             role = "best" if result.is_best_of_group else "alternate"
             lines.append(f"burst: {role} of {result.group_size}")
@@ -376,18 +472,19 @@ class ReviewWindow:
 
     # ------------------------------------------------------------------ thumbnails
 
-    def _show_thumbnail(self, entry: Entry):
-        if entry.thumbnail is not None:
-            self.thumbnail_label.config(image=entry.thumbnail, text="")
+    def _show_thumbnail(self, entry):
+        key = entry.photo
+        if key in self.thumbnails:
+            image = self.thumbnails[key]
+            self.thumbnails.move_to_end(key)
+            self.thumbnail_label.config(image=image or "", text="" if image else "(no preview)")
             return
-
         self.thumbnail_label.config(image="", text="loading preview...", width=40)
-        if not entry.thumbnail_requested:
-            entry.thumbnail_requested = True
-            # Decoding a RAW can take a second or two, and the window must stay usable.
+        if not self.thumbnail_active and not self.cancelled.is_set():
+            self.thumbnail_active = True
             threading.Thread(target=self._load_thumbnail, args=(entry,), daemon=True).start()
 
-    def _load_thumbnail(self, entry: Entry):
+    def _load_thumbnail(self, entry):
         try:
             image = self.thumbnail_loader(entry.photo)
             if image is not None:
@@ -395,29 +492,22 @@ class ReviewWindow:
                 image.thumbnail(THUMBNAIL_SIZE)
         except Exception:
             image = None
-        self._thumbnail_queue.put((entry, image))
+        self.post(self._thumbnail_finished, entry, image)
 
-    def _drain_thumbnail_queue(self):
-        """PhotoImage objects have to be built on the thread that owns the window."""
-        while True:
-            try:
-                entry, image = self._thumbnail_queue.get_nowait()
-            except Empty:
-                break
-            if image is not None:
-                entry.thumbnail = ImageTk.PhotoImage(image)
-                if self.current is entry:
-                    self.thumbnail_label.config(image=entry.thumbnail, text="")
-            elif self.current is entry:
-                self.thumbnail_label.config(image="", text="(no preview)")
-        self.root.after(150, self._drain_thumbnail_queue)
+    def _thumbnail_finished(self, entry, image):
+        self.thumbnail_active = False
+        self.thumbnails[entry.photo] = ImageTk.PhotoImage(image) if image is not None else None
+        if len(self.thumbnails) > 12:
+            self.thumbnails.popitem(last=False)
+        if self.current is not None:
+            self._show_thumbnail(self.current)
 
     # ------------------------------------------------------------------ writing
 
     def _apply_to_all(self):
         """Copy this photograph's ticks onto every other one, text left alone."""
         self._commit_current()
-        if self.current is None:
+        if self.current is None or not self.current.ready or self.writing:
             return
         ticks = {key: self.current.choices.get(key, DEFAULT_CHOICES[key]) for key, _ in FIELDS}
         for index, entry in enumerate(self.entries):
@@ -427,6 +517,8 @@ class ReviewWindow:
         self.status.config(text="Applied the current ticks to every photograph")
 
     def _write(self):
+        if self.writing:
+            return
         self._commit_current()
 
         styles = []
@@ -447,45 +539,63 @@ class ReviewWindow:
             )
             return
 
-        written, missing_on1, failed = 0, [], []
+        tasks = []
         for entry in chosen:
-            result = self._result_with_edits(entry)
+            try:
+                rating = validated_rating(entry.rating) if entry.choices.get("rating") else None
+            except ValueError as exc:
+                messagebox.showwarning("PhotoCuller", f"{entry.photo.name}: {exc}", parent=self.root)
+                return
             options = WriteOptions(
                 keywords=entry.choices.get("keywords", True),
                 culler_keywords=entry.choices.get("culler_keywords", True),
                 description=entry.choices.get("description", True),
-                force_description=entry.choices.get("description", True),
+                force_description=entry.replace_description,
                 analysis=entry.choices.get("analysis", True),
-                # An explicitly ticked rating is a deliberate act, so unlike the command
-                # line's suggestion it is allowed to replace one that is already there.
-                rating=entry.rating if entry.choices.get("rating") else None,
-                force_rating=bool(entry.choices.get("rating")),
+                rating=rating, force_rating=rating is not None,
             )
-            for style in styles:
-                try:
-                    if write_sidecar(result, style, options=options):
-                        written += 1
-                    elif style == "on1" and not entry.photo.with_suffix(".on1").exists():
-                        missing_on1.append(entry.photo.name)
-                    else:
-                        failed.append(f"{entry.photo.name} ({style}) could not be updated")
-                except Exception as e:
-                    failed.append(f"{entry.photo.name}: {e}")
+            tasks.append((self._result_with_edits(entry), options))
+        self.writing = True
+        self.cancel_writes.clear()
+        self.write_button.state(["disabled"])
+        self.cancel_button.config(text="Cancel writes")
+        if self.current:
+            self._show(self.current)
+        self.status.config(text="Checking sidecar destinations")
+        threading.Thread(target=self._write_worker, args=(styles, tasks), daemon=False).start()
 
-        self._report(written, len(chosen), styles, missing_on1, failed)
+    def _write_worker(self, styles, tasks):
+        try:
+            written, missing, failed, skipped = publish_selection(
+                styles, tasks, lambda: self.cancelled.is_set() or self.cancel_writes.is_set(),
+                lambda done, total: self.post(self._write_progress, done, total),
+            )
+        except Exception as exc:
+            written, missing, failed, skipped = 0, [], [str(exc)], 0
+        self.post(self._report, written, len(tasks), styles, missing, failed, skipped)
+
+    def _write_progress(self, done, total):
+        self.status.config(text=f"Processed {done} of {total} sidecar writes")
 
     def _result_with_edits(self, entry: Entry) -> CullResult:
         keywords = [k.strip() for k in entry.keywords_text.split(",") if k.strip()]
         metrics = replace(
             entry.result.metrics, keywords=keywords, description=entry.description_text
         )
-        return replace(entry.result, metrics=metrics)
+        return deepcopy(replace(entry.result, metrics=metrics))
 
     def _report(
         self, written: int, chosen: int, styles: List[str], missing_on1: List[str],
-        failed: List[str],
+        failed: List[str], skipped: int = 0,
     ):
         lines = [f"Wrote {written} sidecar(s) for {chosen} photograph(s) ({', '.join(styles)})."]
+        self.writing = False
+        self.write_button.state(["!disabled"])
+        self.cancel_button.config(text="Cancel")
+        if self.current:
+            self._show(self.current)
+        if skipped:
+            lines.append(f"{skipped} sidecar writes cancelled before starting.")
         if missing_on1:
             lines.append(
                 f"\n{len(missing_on1)} photograph(s) had no .on1 file yet. ON1 has to have "
@@ -502,4 +612,5 @@ class ReviewWindow:
             messagebox.showerror("PhotoCuller", "\n".join(lines), parent=self.root)
         else:
             messagebox.showinfo("PhotoCuller", "\n".join(lines), parent=self.root)
-            self.root.destroy()
+            if not skipped and not missing_on1:
+                self.close()

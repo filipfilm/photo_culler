@@ -4,17 +4,19 @@ from pathlib import Path
 try:
     from .focus_peaking import measure,_rect
     from .extractor import RawThumbnailExtractor
-    from .archive_store import result_from_json
+    from .telemetry import phase
+    from .database_output import open_reader
     from .eye_focus import catalogue_rows, geometry_signature
     from .provenance import source_matches, source_fingerprint
 except ImportError:
     from focus_peaking import measure,_rect
     from extractor import RawThumbnailExtractor
-    from archive_store import result_from_json
+    from telemetry import phase
+    from database_output import open_reader
     from eye_focus import catalogue_rows, geometry_signature
     from provenance import source_matches, source_fingerprint
 
-VERSION=2
+VERSION=3
 FLAGS=("Focus Review: Outside Subject Edges Steeper","Focus Review: Uneven Face Detail",
        "Subject Review: Face Outside Crop")
 
@@ -76,15 +78,19 @@ def enrich_store(store, people_db, guard=lambda: None):
     db = None
     if people_db and Path(people_db).is_file():
         try:
-            db = sqlite3.connect(Path(people_db).resolve().as_uri() + "?mode=ro", uri=True)
-        except sqlite3.Error as e:
+            db = open_reader(people_db, "people")
+        except (sqlite3.Error, OSError, ValueError) as e:
             logging.getLogger(__name__).warning("Face geometry unavailable: %s", e)
     count = 0
     try:
-        for path, payload, fingerprint in store._pages("result,source_fingerprint", "decision<>'Failed'"):
-            result = result_from_json(payload)
-            previous = result.metrics.focus_audit
+        for path, payload, fingerprint in store._pages(
+            "CASE WHEN length(result)<=1048576 THEN result END,source_fingerprint", "decision<>'Failed'"
+        ):
             guard()
+            result = store.read_result(path, payload, fingerprint)
+            if result is None:
+                continue
+            previous = result.metrics.focus_audit
             try:
                 if not source_matches(path, fingerprint):
                     continue
@@ -99,7 +105,8 @@ def enrich_store(store, people_db, guard=lambda: None):
                                   "signature": geometry_signature(boxes)}
                     if previous.get("version") == VERSION and previous.get("geometry") == provenance:
                         continue
-                    image = extractor.extract(Path(path))
+                    with phase("focus_audit_decode"):
+                        image = extractor.extract(Path(path))
                     if image is None:
                         continue
                     audit = audit_image(image, result.metrics.subject_box, boxes or [])

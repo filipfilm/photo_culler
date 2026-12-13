@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Guarantee the culler cannot move, rename or remove a photograph.
+"""Static checks for destructive operations in application code.
 
-A culling tool has exactly one job it must never do. Documenting that in a README is
-not a guarantee; this is. The check reads the source of every module and fails if a
-destructive filesystem call appears anywhere in the package.
+This checks explicit destructive filesystem calls in the application modules.
+Publication and filesystem races also require runtime tests.
 
 If you are adding a feature and this test fails, that is the test working. Do not add
 an exemption for photo files -- write the verdict to a sidecar and let the photographer
@@ -23,11 +22,10 @@ EXEMPT = {
     # Builds throwaway test images in a directory it creates itself under the system
     # temp dir, and cleans that directory up. It never touches the photographs it reads.
     "eval_harness.py",
-    "test_no_destructive_operations.py",
-    # Replaces synthetic fixtures to exercise concurrent source changes.
-    "test_audit_resume.py",
     # The atomic publisher replaces only validated outputs and unlinks its own temp file.
     "safe_output.py",
+    # The installer removes only its private staging directory.
+    "on1_plugin/install.py",
 }
 
 # Calls that can destroy or relocate a file on disk.
@@ -95,12 +93,14 @@ def scan(source_path: Path):
 def test_no_destructive_filesystem_calls():
     offenders = {}
 
-    for source_path in sorted(PACKAGE.glob("*.py")):
-        if source_path.name in EXEMPT:
+    paths = [*PACKAGE.glob("*.py"), *(PACKAGE / "on1_plugin").glob("*.py")]
+    for source_path in sorted(paths):
+        relative = source_path.relative_to(PACKAGE).as_posix()
+        if relative in EXEMPT or source_path.name.startswith("test_"):
             continue
         findings = scan(source_path)
         if findings:
-            offenders[source_path.name] = findings
+            offenders[relative] = findings
 
     assert not offenders, (
         "This tool must never move, rename or remove a photograph. Found:\n"

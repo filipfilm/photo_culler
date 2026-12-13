@@ -69,10 +69,11 @@ class BlurDetector:
             )
 
     def _to_gray_array(self, image: Image.Image) -> np.ndarray:
-        working = image.copy()
-        if working.mode != "L":
-            working = working.convert("L")
-        working.thumbnail((ANALYSIS_EDGE, ANALYSIS_EDGE), Image.Resampling.LANCZOS)
+        working = image if image.mode == "L" else image.convert("L")
+        if max(working.size) > ANALYSIS_EDGE:
+            if working is image:
+                working = image.copy()
+            working.thumbnail((ANALYSIS_EDGE, ANALYSIS_EDGE), Image.Resampling.LANCZOS)
         return np.asarray(working, dtype=np.uint8)
 
     def _tile_variances(self, laplacian: np.ndarray) -> np.ndarray:

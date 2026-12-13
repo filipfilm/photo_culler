@@ -2,6 +2,7 @@
 import json
 import logging
 from types import SimpleNamespace
+from contextlib import nullcontext
 
 import numpy as np
 from PIL import Image
@@ -19,17 +20,28 @@ from vision import CANARY_SCHEMA, FOCUS_SCHEMA, TAG_SCHEMA, TRIAGE_SCHEMA, Ollam
 
 @pytest.fixture
 def transport(monkeypatch):
-    state = SimpleNamespace(calls=[], response={}, status=200)
+    state = SimpleNamespace(calls=[], response={}, status=200, envelope=None, digest="mock-digest", sessions=[])
 
     def request(session, method, url, **kwargs):
         assert session.trust_env is False
         assert kwargs["allow_redirects"] is False
         state.calls.append((method, url, kwargs["json"]))
-        value = state.response
-        if not isinstance(value, str):
-            value = json.dumps(value)
-        return SimpleNamespace(status_code=state.status, text="synthetic HTTP response",
-                               json=lambda: {"response": value})
+        state.sessions.append(session)
+        if url.endswith("/api/tags"):
+            data = {"models": [{"name": "mock:latest", "digest": state.digest}]}
+        elif url.endswith("/api/version"):
+            data = {"version": "test-version"}
+        else:
+            value = state.response
+            if callable(value):
+                value = value(kwargs["json"])
+            if not isinstance(value, str):
+                value = json.dumps(value)
+            data = {"model": "mock:latest", "done": True, "done_reason": "stop", "response": value}
+            if state.envelope is not None:
+                data = state.envelope
+        body = data if isinstance(data, bytes) else json.dumps(data).encode()
+        return nullcontext(SimpleNamespace(status_code=state.status, iter_content=lambda **_: [body]))
 
     monkeypatch.setattr(vision.requests.Session, "request", request)
     return state
@@ -59,7 +71,7 @@ def test_photo_transport_blocks_remote_and_redirects_by_default(transport, monke
     assert not transport.calls
 
     transport.status = 307
-    with pytest.raises(ValueError, match="307"):
+    with pytest.raises(vision.BackendUnavailable, match="307"):
         analyzer()._generate("synthetic", ["mock-image"])
     assert [call[1] for call in transport.calls] == ["http://127.0.0.1:11434/api/generate"]
 
@@ -108,7 +120,7 @@ def test_patch_ids_must_be_unique_and_refer_to_sent_images(transport):
     reply = {"context_focus": "sharp", "context_reason": "subject", "patches": [patch]}
     transport.response = reply
     assert a._generate_json("synthetic", ["context", "patch"], EYE_FOCUS_SCHEMA) == reply
-    for invalid in ([patch, patch], [dict(patch, patch=2)], [dict(patch, patch=True)]):
+    for invalid in ([], [patch, patch], [dict(patch, patch=2)], [dict(patch, patch=True)]):
         transport.response = dict(reply, patches=invalid)
         with pytest.raises(ValueError):
             a._generate_json("synthetic", ["context", "patch"], EYE_FOCUS_SCHEMA)

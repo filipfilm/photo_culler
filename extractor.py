@@ -6,13 +6,20 @@ from typing import Dict, Optional, Tuple
 import io
 import logging
 import numpy as np
+import PIL
+from PIL import features
+import importlib.metadata
 
 from PIL import Image, ImageOps
 
 try:
-    from .capture_settings import from_image, from_file
+    from .capture_settings import exiftool_path, from_image, from_file, parse_original_time, read_original_times
+    from .provenance import source_fingerprint, source_matches
+    from .telemetry import phase
 except ImportError:
-    from capture_settings import from_image, from_file
+    from capture_settings import exiftool_path, from_image, from_file, parse_original_time, read_original_times
+    from provenance import source_fingerprint, source_matches
+    from telemetry import phase
 
 try:
     import rawpy
@@ -43,19 +50,67 @@ _DATETIME_ORIGINAL = 36867
 _DATETIME = 306
 
 
+MAX_IMAGE_PIXELS = 120_000_000
+MAX_IMAGE_EDGE = 32_768
+MAX_SOURCE_BYTES = 2 * 1024**3
+
+
+def check_dimensions(width, height):
+    if (min(width, height) <= 0 or max(width, height) > MAX_IMAGE_EDGE
+            or width * height > MAX_IMAGE_PIXELS):
+        raise ValueError(f"Image exceeds decode limits ({width} × {height})")
+
+
+def check_raw_dimensions(raw):
+    size = raw.sizes
+    check_dimensions(size.raw_width, size.raw_height)
+
+
+def _dependency_version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+
 class RawThumbnailExtractor:
     """Extracts a usable image from RAW and standard formats."""
 
     def __init__(self, cache_dir: Optional[Path] = None, enrich_exif: bool = True):
         self.cache_dir = cache_dir
         self.enrich_exif = enrich_exif
+        self.exiftool = exiftool_path() if enrich_exif else None
+        try:
+            self.exiftool_fingerprint = source_fingerprint(self.exiftool) if self.exiftool is not None else None
+        except OSError:
+            self.exiftool_fingerprint = None
         self.logger = logging.getLogger(__name__)
         self.raw_extensions = RAW_EXTENSIONS
+
+    def capabilities(self, *, metadata=True):
+        tool = None
+        if metadata and self.exiftool is not None:
+            tool = [str(self.exiftool), self.exiftool_fingerprint]
+        try:
+            import cv2
+            cv_version = cv2.__version__
+        except ImportError:
+            cv_version = None
+        return {
+            "pillow": PIL.__version__, "jpeg": features.version_codec("jpg"),
+            "rawpy": rawpy.__version__ if RAWPY_AVAILABLE else None,
+            "libraw": list(rawpy.libraw_version) if RAWPY_AVAILABLE else None,
+            "pillow_heif": _dependency_version("pillow-heif") if HEIF_AVAILABLE else None,
+            "libheif": getattr(pillow_heif, "libheif_info", lambda: None)() if HEIF_AVAILABLE else None,
+            "opencv": cv_version, "numpy": np.__version__, "imagehash": _dependency_version("ImageHash"),
+            "exiftool": tool,
+        }
 
     # ------------------------------------------------------------------ public
 
     def extract(self, filepath: Path) -> Optional[Image.Image]:
-        image, _ = self.extract_with_info(filepath)
+        image, _ = self._extract(filepath, pixels_only=True)
         return image
 
     def extract_thumbnail(self, filepath: Path) -> Optional[Image.Image]:
@@ -68,34 +123,80 @@ class RawThumbnailExtractor:
         Capture time comes back here rather than from a second pass because decoding a
         RAW file twice to read one timestamp is the most expensive way to get it.
         """
+        return self._extract(filepath, pixels_only=False)
+
+    def _extract(self, filepath, *, pixels_only):
+        filepath = Path(filepath)
         suffix = filepath.suffix.lower()
         try:
+            fingerprint = source_fingerprint(filepath)
+            if int(fingerprint.split(":")[2]) > MAX_SOURCE_BYTES:
+                raise ValueError("Source exceeds the decode file-size limit")
             if suffix in self.raw_extensions:
                 if not RAWPY_AVAILABLE:
-                    self.logger.warning(
-                        f"rawpy not installed, skipping RAW file {filepath.name}"
-                    )
+                    self.logger.warning("rawpy unavailable for %s", filepath.name)
                     return None, {}
-                image, info = self._extract_raw(filepath)
-                if image is not None and self.enrich_exif:
-                    info["capture_settings"] = {**info.get("capture_settings", {}), **from_file(filepath)}
+                image, info = self._extract_raw(filepath, pixels_only=pixels_only)
+                if image is not None and not pixels_only and self.exiftool is not None:
+                    try:
+                        if not source_matches(self.exiftool, self.exiftool_fingerprint):
+                            raise ValueError("ExifTool changed or disappeared during this run")
+                        capture_info = {}
+                        with phase("exiftool"):
+                            settings = from_file(filepath, tool=self.exiftool, strict=True, capture_info=capture_info)
+                        if not source_matches(self.exiftool, self.exiftool_fingerprint):
+                            raise ValueError("ExifTool changed while reading capture metadata")
+                        info["capture_settings"].update(settings)
+                        info.update(capture_info)
+                    except (OSError, ValueError) as exc:
+                        self.logger.warning("Optional capture metadata unavailable for %s: %s", filepath.name, exc)
+                        info["metadata_status"] = "failed"
+                    except Exception:
+                        self.logger.warning("Optional capture metadata unavailable for %s", filepath.name, exc_info=True)
+                        info["metadata_status"] = "failed"
                 return image, info
 
             if suffix in HEIF_EXTENSIONS and not HEIF_AVAILABLE:
-                self.logger.warning(
-                    f"pillow-heif not installed, skipping {filepath.name}. "
-                    "Install it with: pip install pillow-heif"
-                )
+                self.logger.warning("pillow-heif unavailable for %s", filepath.name)
                 return None, {}
 
             with Image.open(filepath) as image:
-                info = {**self._capture_time_info(image, filepath),
-                        "capture_settings": from_image(image)}
-                return ImageOps.exif_transpose(image), info
+                check_dimensions(*image.size)
+                info = {} if pixels_only else self._image_info(image, filepath)
+                oriented = self._oriented(image)
+            # Some phone/HEIF and camera exports keep capture metadata outside the
+            # EXIF block exposed by Pillow. Only recover explicit original dates.
+            if (not pixels_only and self.exiftool is not None
+                    and info.get("capture_time_source") != "capture"):
+                try:
+                    if not source_matches(self.exiftool, self.exiftool_fingerprint):
+                        raise ValueError("ExifTool changed or disappeared during this run")
+                    with phase("capture_timestamp"):
+                        stamps = read_original_times([filepath], tool=self.exiftool)
+                    if not source_matches(self.exiftool, self.exiftool_fingerprint):
+                        raise ValueError("ExifTool changed while reading capture timestamp")
+                    stamp = stamps.get(str(filepath.absolute()))
+                    if stamp is not None:
+                        info.update(capture_time=stamp, capture_time_source="capture")
+                except Exception as exc:
+                    self.logger.warning("Optional original timestamp unavailable for %s: %s", filepath.name, exc)
+            return oriented, info
 
-        except Exception as e:
-            self.logger.error(f"Failed to extract image from {filepath.name}: {e}")
+        except Exception as exc:
+            self.logger.error("Failed to extract image from %s: %s", filepath.name, exc)
             return None, {}
+
+    def _image_info(self, image, filepath):
+        return {**self._capture_time_info(image, filepath),
+                "capture_settings": from_image(image) if self.enrich_exif else {}}
+
+    @staticmethod
+    def _oriented(image):
+        # Bad optional EXIF cannot make an otherwise decodable image unreadable.
+        try:
+            return ImageOps.exif_transpose(image)
+        except (ValueError, SyntaxError, TypeError, IndexError, KeyError, OSError):
+            return image.copy()
 
     # ------------------------------------------------------------------ internals
 
@@ -118,45 +219,48 @@ class RawThumbnailExtractor:
         except Exception:
             return None
 
-    def _extract_raw(self, filepath: Path) -> Tuple[Optional[Image.Image], Dict]:
-        try:
-            with rawpy.imread(str(filepath)) as raw:
-                saturation = self._raw_saturation(raw)
-                # The embedded JPEG preview is both the fastest path to pixels and the
-                # place the camera's EXIF survives, so try it first.
-                try:
+    def _extract_raw(self, filepath, *, pixels_only):
+        with rawpy.imread(str(filepath)) as raw:
+            check_raw_dimensions(raw)
+            saturation = None if pixels_only else self._raw_saturation(raw)
+            try:
+                with phase("raw_preview"):
                     thumb = raw.extract_thumb()
                     if thumb.format == rawpy.ThumbFormat.JPEG:
                         with Image.open(io.BytesIO(thumb.data)) as image:
-                            info = {
-                                **self._capture_time_info(image, filepath),
-                                "raw_saturated_fraction": saturation,
-                                "capture_settings": from_image(image),
+                            check_dimensions(*image.size)
+                            info = {} if pixels_only else {
+                                **self._image_info(image, filepath),
+                                "raw_saturated_fraction": saturation, "raw_geometry": "embedded_preview",
                             }
-                            return ImageOps.exif_transpose(image), info
-                except Exception:
-                    pass
+                            return self._oriented(image), info
+            except Exception:
+                pass
 
-                # No usable preview: demosaic at half size, which is still far more
-                # resolution than any of the analysis needs.
+            # Same half-size LibRaw rendering as the full analysis path.
+            with phase("raw_develop"):
                 rgb = raw.postprocess(
                     use_camera_wb=True, half_size=True, no_auto_bright=False, output_bps=8
                 )
-                return Image.fromarray(rgb), {"capture_time": self._mtime(filepath), "capture_time_source": "mtime", "raw_saturated_fraction": saturation}
-
-        except Exception as e:
-            self.logger.error(f"Failed to process RAW file {filepath.name}: {e}")
-            return None, {}
+            check_dimensions(rgb.shape[1], rgb.shape[0])
+            return Image.fromarray(rgb), {} if pixels_only else {
+                "capture_time": self._mtime(filepath), "capture_time_source": "mtime",
+                "capture_settings": {}, "raw_saturated_fraction": saturation, "raw_geometry": "libraw_half",
+            }
 
     def _capture_time_info(self, image: Image.Image, filepath: Path) -> Dict:
         try:
             exif = image.getexif()
             if exif:
-                original = exif.get_ifd(34665).get(_DATETIME_ORIGINAL) or exif.get(_DATETIME_ORIGINAL)
-                raw_value = original or exif.get(_DATETIME)
-                if raw_value:
-                    return {"capture_time": datetime.strptime(str(raw_value), "%Y:%m:%d %H:%M:%S"),
-                            "capture_time_source": "capture" if original else "exif_modified"}
+                nested = exif.get_ifd(34665)
+                original = nested.get(_DATETIME_ORIGINAL) or exif.get(_DATETIME_ORIGINAL)
+                subseconds = nested.get(37521) or exif.get(37521)
+                stamp = parse_original_time(original, subseconds)
+                if stamp is not None:
+                    return {"capture_time": stamp, "capture_time_source": "capture"}
+                modified = parse_original_time(exif.get(_DATETIME))
+                if modified is not None:
+                    return {"capture_time": modified, "capture_time_source": "exif_modified"}
         except Exception:
             pass
         return {"capture_time": self._mtime(filepath), "capture_time_source": "mtime"}

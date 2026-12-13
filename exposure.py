@@ -43,10 +43,11 @@ class ExposureMeter:
 
     def measure(self, image: Image.Image) -> Dict[str, float]:
         try:
-            working = image.copy()
-            if working.mode != "L":
-                working = working.convert("L")
-            working.thumbnail((ANALYSIS_EDGE, ANALYSIS_EDGE), Image.Resampling.LANCZOS)
+            working = image if image.mode == "L" else image.convert("L")
+            if max(working.size) > ANALYSIS_EDGE:
+                if working is image:
+                    working = image.copy()
+                working.thumbnail((ANALYSIS_EDGE, ANALYSIS_EDGE), Image.Resampling.LANCZOS)
             luma = np.asarray(working, dtype=np.uint8)
 
             total = luma.size

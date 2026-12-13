@@ -17,19 +17,103 @@ Run with /opt/homebrew/bin/python3.11 from the project directory:
 
 Review a suggested group, select the faces you have verified, and enter a name.
 Split or merge suggested groups manually; the original photos are never changed.
-Confirmed labels are stored in the catalogue only. Automatic XMP export is
-unavailable.
+Confirmed labels are stored locally. The People manager can explicitly synchronize
+confirmed names to XMP or ON1 sidecars; suggestions are never published.
 
 For a complete report-only archive run:
 
     python3.11 archive_run.py /path/to/photos --output /path/to/photos/cull_runs/archive
 
-The scanner resumes from the local face database. Quality results are committed
-individually to SQLite and existing compatible JSON cache entries can be reused.
-Use the same arguments on restart; a final CSV is exported from the database.
-No original or ON1/XMP sidecar is changed.
+The scanner resumes from the local face database. The archive keeps a separate v9
+quality database with per-photo commits and validated model stages. Use the same
+arguments on restart for compatible evidence. The archive exports a CSV and a summary
+of pending, failed and omitted results.
 
-Face rescans commit the new geometry and source fingerprint together. Previously
-confirmed names stay in the catalogue. Legacy or stale geometry is excluded from
-focus analysis until a current scan is available. If a rescan replaces a face
-selected in a review window, refresh the group before assigning a name.
+Face rescans commit the new geometry and source fingerprint together. A revised
+source with confirmed names keeps its historical labelled observations. Its current
+geometry is stored independently and can supply focus crops. The scanner reports
+how many photos have historical named observations. If a rescan replaces a
+selected observation, refresh the group before assigning a name. See the
+[compatibility and recovery notes](AUDIT_IMPLEMENTATION.md#compatibility-and-recovery)
+for the additive People schema migration and archive version change.
+
+## Persistent People Archive
+
+On this Mac, the permanent catalogue is now
+`~/Library/Application Support/PhotoCuller/people_archive.sqlite3`.
+The original per-run databases remain unchanged. The default CLI and People
+manager use the permanent database when it exists; explicit `--db` still
+selects a different catalogue.
+
+Double-click **People Archive.command** in your home Applications folder, or run:
+
+    /opt/homebrew/bin/python3.11 people.py review
+
+- **Groups:** browse anonymous face clusters; explicitly select verified faces
+  and name them. Split or merge suggested groups without assigning new names.
+- **People:** view confirmed faces across all folders, not only one cluster.
+- **Matches:** choose a confirmed name and Find matches. Matching compares
+  current embeddings with up to 32 distributed confirmed examples per person.
+  Similarity thresholds and margins are heuristic, not confidence percentages.
+  Review the suggested face crops and approve only those you recognize.
+  Rejected suggestions are remembered; no suggested match is automatically named.
+- **Scan another folder:** detect faces and reuse current observations; this
+  does not invoke Qwen.
+- **Export People CSV:** export current photo paths, fingerprints, confirmed
+  names and reserved `CullerPerson:Name` keywords without writing sidecars.
+- **Sync XMP / ON1 keywords:** explicitly select a folder and approve publishing.
+  Only the reserved People namespace is synchronized, including removal of
+  cleared labels. Original photos, ratings, captions and unrelated keywords
+  are preserved. Normal sidecar modification timestamps can change. Ambiguous
+  ownership or changed files are skipped. ON1 sync requires existing ON1 sidecars.
+
+CLI equivalents:
+
+    python3.11 people.py scan /path/to/another/folder
+    python3.11 people.py export /path/to/new/people-keywords.csv
+    python3.11 people.py publish /path/to/photos --style xmp --confirm
+
+Never share the catalogue inadvertently: it contains private face crops and
+biometric embeddings. Suggestions exclude historical or incompatible embeddings.
+Confirmed labels for still-current originals can be exported independently of
+the embedding version. Names on changed originals are withheld until reviewed.
+Large-archive matching is chunked exact search; performance and match quality
+at 100,000 photos have not yet been validated.
+
+### Consolidate anonymous groups
+
+The Groups view hides one-off anonymous faces by default. Change Minimum
+appearances to 1 to see them again, or 5/10/20 to concentrate on recurring
+subjects. Confirmed groups are always shown. These are counts of face
+observations, not independent visits or unique people.
+
+Consolidate similar groups merges anonymous groups using existing embeddings,
+with a balanced average cross-group similarity threshold of 0.50 and minimum
+cross-pair similarity of 0.30. It never merges two faces from the same
+photograph, and skips groups containing confirmed names, stale sources or
+incompatible embeddings. It records group moves in the database. No names are
+assigned, and no observations or images are removed. A more permissive cluster
+can contain different people, so verify individual faces before naming them.
+
+The exact consolidation currently supports at most 5,000 face observations;
+large-archive indexed consolidation remains future work.
+
+### Naming workflow and sliders
+
+The Unnamed view shows only faces awaiting confirmation. A completed group leaves
+that view; partially named groups retain only the unconfirmed faces. Confirmed
+faces remain in People. The appearances slider (1–50) filters groups by their
+original number of observations. Set it to 1 to recover hidden one-offs.
+
+The similarity slider (0.40–0.85) controls Find matches and the consolidation
+preview. Lower means broader suggestions. It does not silently merge or split
+groups; consolidation requires approval. Raising the cutoff does not undo
+previously accepted merges. Similarity is not an identity probability.
+
+Naming or clearing names in the desktop manager now queues metadata
+synchronization in the same catalogue transaction, then writes the affected XMP
+sidecars and any existing ON1 sidecars. It does not modify the image files.
+Only the reserved CullerPerson: keywords are synchronized. Failed writes remain
+in the persistent queue; Retry metadata writes attempts them again. If a
+sidecar's ownership is ambiguous or the original has changed, no unsafe write
+is performed.

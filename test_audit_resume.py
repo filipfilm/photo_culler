@@ -55,12 +55,22 @@ class FakeAnalyzer:
         if self.fingerprint["digest"] != self.digest:
             raise ModelChanged("digest changed")
 
-    def prepare_visual(self, image):
+    def prepare_visual(self, image, *, gray=None):
         return None
 
     def analyze(self, image, **kwargs):
-        return ImageMetrics.from_triage(dict(verdict="keep", subject_sharpness="sharp",
-                                             exposure="good", framing="fine"))
+        overview = dict(subject="test", subject_box=[0, 0, 1000, 1000], detail_boxes=[],
+                        orientation="upright", technical_issues=[], verdict_reason="", verdict="keep",
+                        subject_sharpness="sharp", exposure="good", framing="fine")
+        metrics = ImageMetrics.from_triage(overview)
+        metrics.overview = overview
+        return metrics
+
+    def refresh_focus(self, image, metrics, geometry):
+        metrics.focus_reason = "Synthetic focus refresh"
+
+    def describe(self, image):
+        return "", []
 
 
 def test_archive_per_file_failures_do_not_stall_and_tags_retry_without_quality(tmp_path, monkeypatch):
@@ -80,6 +90,8 @@ def test_archive_per_file_failures_do_not_stall_and_tags_retry_without_quality(t
 
         def describe(self, image):
             tag_calls.append(image.size)
+            if len(tag_calls) == 1:
+                return "", []
             return "A valid synthetic caption", ["synthetic"]
 
     monkeypatch.setattr(batch, "OllamaVisionAnalyzer", Analyzer)
@@ -96,7 +108,7 @@ def test_archive_per_file_failures_do_not_stall_and_tags_retry_without_quality(t
         assert db.execute("SELECT COUNT(*) FROM jobs WHERE decision='Failed'").fetchone()[0] == 12
     assert archive_run.main() == 1  # Unreadable files remain visible in the exit status.
     assert jobs == [(100, 100)]
-    assert tag_calls == [(100, 100)]
+    assert tag_calls == [(100, 100), (100, 100)]
     with sorted(output.glob("*.csv"))[-1].open() as handle:
         rows = list(csv.DictReader(handle))
     assert next(item for item in rows if item["filename"] == good.name)["description"] == "A valid synthetic caption"

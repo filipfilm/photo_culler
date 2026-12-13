@@ -77,10 +77,12 @@ photo paths and prefix formula-like text with an apostrophe to keep it inert in 
 spreadsheet. The report reader decodes that prefix for CSVs written by PhotoCuller.
 
 `--csv-file` requires a `.csv` destination. CSV and sidecar outputs reject symbolic
-links, multiply linked files, and paths that overlap input photos. XMP updates keep
-existing captions, other description languages, ratings, and unrelated metadata.
-An unreadable XMP sidecar is left untouched and counted as a failed write. A partial CLI
-run writes the available results and exits with a nonzero status.
+links, multiply linked files, and paths that overlap input photos. Existing-file
+publication retains a hidden recovery entry or snapshot. Close other catalogue
+editors before writing, particularly on filesystems without atomic exchange support.
+A partial CLI run writes the available analysis and exits with a nonzero status.
+See the [audit implementation report](AUDIT_IMPLEMENTATION.md) for recovery steps,
+input limits, checkpoint compatibility, and the offline benchmark.
 
 Ollama requests use a loopback address by default and bypass redirects and environment
 proxies. To send photo pixels to a configured remote Ollama server, pass
@@ -107,7 +109,8 @@ photograph you get the verdict, the preview, and a tick box per field:
 | --- | --- |
 | Culling keywords (`PhotoCuller:Keep`, confidence, issues) | on |
 | Descriptive keywords — editable | on |
-| Description — editable | on |
+| Description — editable, fills an empty caption | on |
+| Replace an existing caption | **off** |
 | Full analysis block | on |
 | Star rating | **off** |
 
@@ -122,10 +125,9 @@ to write metadata. "Send to Other Application" is the one door, so the plugin is
 application bundle — an AppleScript droplet that catches the open-documents event and
 hands the paths to Python. Two consequences worth knowing:
 
-- **Send To renders a copy first**, usually a TIFF beside the RAW. Metadata on that copy
-  would be useless, so a render is traced back to its original by filename and the
-  sidecar is written for the original. The window says `sent as DSC_0001.tif, writing to
-  the original` when this happens.
+- **Send To can supply a rendered copy.** For an ambiguous TIFF or PSD, choose the
+  exact analysis and write target in the dialog. A directly selected JPEG stays selected
+  even if a RAW with the same stem sits beside it.
 - **macOS keeps unsigned applications out of `~/Documents`, `~/Desktop` and
   `~/Downloads`.** If the project lives in one of those, the installer also leaves a
   readable copy in `~/Library/Application Support/PhotoCuller/` and the bundle runs that
@@ -134,32 +136,41 @@ hands the paths to Python. Two consequences worth knowing:
   instead. Photographs themselves are unaffected: they arrive as arguments from an
   application you chose, which is exactly the case macOS permits.
 
-If Ollama is not running the window offers to fall back to measurement-only fast mode.
-Anything that goes wrong before the window appears is logged to
-`~/Library/Logs/PhotoCuller.log`.
+If Ollama is unavailable at startup the window offers measurement-only fast mode.
+For terminal diagnostics, run `python3 on1_plugin/app.py` with paths to your selection.
 
 For a whole shoot, use the command line instead — it caches, resumes, and writes a CSV
 and a contact sheet.
 
 ## Long runs are safe to interrupt
 
-Analysis is cached per photograph (default `~/.cache/photo_culler`), so a crash, a
-Ctrl-C or a sleep-lid moment costs nothing: re-run the same command and it resumes where
-it stopped, at cache speed. An interrupted run still writes its CSV for whatever
-finished. Transient Ollama hiccups are retried once; if ten photographs fail in a row
-the run stops and says so, rather than burning hours marking the rest of the folder
-Failed because the backend died.
+The folder CLI caches completed photos in `~/.cache/photo_culler` by default.
+An interrupted run returns available results once running workers finish. For large
+collections, use `archive_run.py` with a dedicated output folder and People database.
+It commits validated stages and quality results to SQLite and resumes compatible jobs
+with the same arguments. A tagging service failure leaves completed quality available
+and metadata pending. File symlinks and nested symlink directories are excluded when
+walking a selected folder. The selected archive root is resolved once.
+
+```bash
+python archive_run.py ~/Photos/Shoot --output ~/Photos/Shoot/cull_runs/archive
+```
+
+Archive v9 uses new evidence provenance. Keep older checkpoints for historical exports
+and start a new v9 checkpoint for analysis. The archive writes timestamped CSV, summary
+JSON and bounded logs. The audit report describes [checkpoint compatibility and recovery](AUDIT_IMPLEMENTATION.md#compatibility-and-recovery).
 
 ### Options
 
 | Flag | Effect |
 |---|---|
 | `--fast` | Measurement only, no model. Sorts Keep/Review, never deletes. ~0.05 s/photo. |
-| `--dry-run` | Analyse and report; write nothing. |
+| `--dry-run` | Analyse and print results with report, sidecar and cache I/O disabled. |
 | `--model` | Pick an Ollama model. Default: auto-detect the best installed one. |
 | `--no-tags` | Skip descriptions and keywords. Roughly twice as fast. |
 | `--no-grouping` | Do not group bursts or demote near-duplicates. |
-| `--override` | Replace existing keywords and descriptions. Ratings are always kept. |
+| `--override` | Replace existing keywords and descriptions when completed metadata provides replacements. |
+| `--qualified-xmp` | Create `photo.ext.xmp` where no XMP exists. Use this convention only with a compatible catalogue. |
 | `--suggest-ratings` | Set stars on *unrated* photos. Off by default; never overwrites a rating you set. |
 | `--cache-dir` | Where results are cached. Default `~/.cache/photo_culler`; `--no-cache` disables. |
 | `--workers` | Parallel requests to Ollama (see [Speed](#speed)). |
@@ -298,7 +309,7 @@ detail; a low score might just be fog. So it can veto a deletion but never cause
 Two levels, both worth running after changing anything:
 
 ```bash
-# Proof that no code path can move, rename or remove a photograph.
+# Static checks for destructive filesystem calls.
 python test_no_destructive_operations.py
 
 # Decision-logic invariants. No model needed, runs instantly.
@@ -341,18 +352,18 @@ culler_universal.py  Entry point, XMP sidecars
 on1_plugin/install.py  Builds PhotoCuller.app, the bundle ON1 sends photos to
 on1_plugin/app.py      Plugin entry point: analyse a selection, show the popup
 on1_plugin/review.py   The metadata popup
-on1_plugin/resolve.py  Traces ON1's rendered copies back to the originals
+on1_plugin/resolve.py  Resolves exact selections and offers render targets
 
 test_decision.py  Invariants for the two-witness rule
 test_formats.py   Accepted formats, and the two extension lists agreeing
-test_no_destructive_operations.py  Proof no code path can touch a photo file
+test_no_destructive_operations.py  Static filesystem checks
 test_on1_plugin.py  Which file gets culled, and which metadata reaches disk
 eval_harness.py   End-to-end check against generated ground truth
 ```
 
 ## What gets written where
 
-Three things land on every photo, in both sidecar formats:
+Sidecars can carry the following fields in both formats.
 
 **Keywords** — the searchable part. `PhotoCuller:Keep`, `CullerConfidence:0.90`,
 `CullerIssues:soft focus, motion blur`, `CullerSuggestedRating:5`, plus
@@ -360,7 +371,7 @@ Three things land on every photo, in both sidecar formats:
 keywords and everything that was already there.
 
 **Description** — the plain sentence, in `metadata.Description` (ON1) or
-`dc:description` (XMP).
+`dc:description` (XMP). Pending tagging leaves the existing description and descriptive keywords intact.
 
 **The full analysis** — verdict, confidence, sharpness/exposure/framing categories, all
 four scores, the measured sharpness and the model's reasoning. In ON1 that is a JSON
@@ -373,8 +384,8 @@ Bridge and ON1 actually display.
 empty ones are filled. The culler's opinion is always available as the
 `CullerSuggestedRating` keyword regardless.
 
-Everything above, plus `subject`, `burst_size`, `best_of_burst` and `duplicate_of`, is
-also in the run's CSV — 21 columns, the complete record.
+The CSV also includes the subject, burst role, source fingerprint and the path and
+fingerprint of a verified duplicate target when available.
 
 ## Notes on your photo app
 
@@ -382,8 +393,11 @@ also in the run's CSV — 21 columns, the complete record.
 files ON1 has already created, rather than inventing sidecars that could confuse the
 catalogue. Restart ON1 afterwards to see the keywords.
 
-**Everything else**: `.xmp` sidecars are written as `photo.NEF.xmp`. Existing ratings,
-keywords and descriptions are preserved unless you pass `--override`.
+**Everything else** uses `photo.xmp` by default for a single unambiguous owner.
+An existing extension-qualified sidecar is used when ownership is clear. Use
+`--qualified-xmp` to create `photo.NEF.xmp` and `photo.JPG.xmp` for a same-stem
+pair in catalogues that support those names. A shared or competing existing XMP
+is reported for manual resolution.
 
 Either way, search for `PhotoCuller:Review` to work through the uncertain frames, or
 `PhotoCuller:Delete` to see the rejects. Those files are still sitting exactly where

@@ -2,7 +2,9 @@
 Retain existing overview, exposure, recovery, tags and prior Review decisions.
 Compare against stored independent judgments without passing them into inference.
 """
-import argparse, csv, json, logging, sqlite3, time
+import argparse, csv, json, logging, time
+from contextlib import closing
+from database_output import open_reader
 from pathlib import Path
 from collections import Counter
 from eye_focus import EyeGeometry,eye_views,assess_eye_focus,VERSION
@@ -28,7 +30,7 @@ def main():
                               context_tokens=8192,timeout=300,verify_vision=True)
     monitor=HardwareMonitor(a.output/"hardware.jsonl").start()
     try:
-        with sqlite3.connect(a.db.resolve().as_uri()+"?mode=ro",uri=True) as db, (a.output/"results.jsonl").open("x") as f:
+        with closing(open_reader(a.db, "archive")) as db, (a.output/"results.jsonl").open("x") as f:
             for rec in sample:
                 n=rec["id"];path=Path(rec["path"]);started=time.monotonic()
                 old=json.loads(db.execute("SELECT result FROM jobs WHERE path=? AND active=1",(str(path),)).fetchone()[0])
@@ -73,7 +75,7 @@ def main():
                 independent_focus=rr["focus"],old_focus=r["old_focus"],new_focus=r["new_focus"],
                 independent_decision=rr["decision"],old_decision=r["old_decision"],new_decision=r["new_decision"],
                 focus_seconds=r["focus_seconds"],elapsed_seconds=r["elapsed_seconds"],reason=r.get("reason","")))
-        with (a.output/"comparison.csv").open("w",newline="") as f:
+        with (a.output/"comparison.csv").open("x",newline="") as f:
             w=csv.DictWriter(f,fieldnames=list(fields[0]));w.writeheader();w.writerows(fields)
         def coarse(v):
             return "usable" if v in ("sharp","acceptable") else "soft" if v in ("soft","unusable") else "uncertain"
@@ -82,7 +84,8 @@ def main():
             summary[version]={k:sum(r[version+"_"+k]==r["independent_"+k] for r in fields) for k in ("decision","focus")}
             summary[version]["coarse_focus"]=sum(coarse(r[version+"_focus"])==coarse(r["independent_focus"]) for r in fields)
             summary[version]["confusion"]={"/".join(k):v for k,v in Counter((r["independent_decision"],r[version+"_decision"]) for r in fields).items()}
-        (a.output/"summary.json").write_text(json.dumps(summary,indent=2))
+        with (a.output/"summary.json").open("x", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2)
         print("SUMMARY",json.dumps(summary),flush=True)
     finally:
         monitor.stop()

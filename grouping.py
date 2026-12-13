@@ -29,9 +29,11 @@ except ImportError:
 try:
     from .decision import DELETE, FAILED, KEEP, REVIEW
     from .models import CullResult
+    from .provenance import source_matches
 except ImportError:
     from decision import DELETE, FAILED, KEEP, REVIEW
     from models import CullResult
+    from provenance import source_matches
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +66,8 @@ def compute_phash(image) -> Optional[str]:
     if not IMAGEHASH_AVAILABLE:
         return None
     try:
-        gray = np.asarray(image.convert("L").resize((32,32), Image.Resampling.LANCZOS), dtype=np.float32)
+        gray = image if image.mode == "L" else image.convert("L")
+        gray = np.asarray(gray.resize((32,32), Image.Resampling.LANCZOS), dtype=np.float32)
         dct = cv2.dct(gray)[:8,:8]
         bits = (dct > np.median(dct)).ravel()
         return f"{int(''.join('1' if bit else '0' for bit in bits), 2):016x}"
@@ -118,6 +121,7 @@ def group_photos(
     burst_gap_seconds: float = DEFAULT_BURST_GAP_SECONDS,
     similar_distance: int = SIMILAR_DISTANCE,
     use_peaking: bool = True,
+    cancelled=lambda: False,
 ) -> List[PhotoGroup]:
     """Partition results into bursts of visually similar, near-simultaneous frames."""
     usable = [r for r in results if r.decision != FAILED]
@@ -132,15 +136,19 @@ def group_photos(
 
     ordered = sorted(usable, key=order_key)
 
-    return list(iter_ordered_groups(ordered, burst_gap_seconds, similar_distance, use_peaking=use_peaking))
+    return list(iter_ordered_groups(ordered, burst_gap_seconds, similar_distance, use_peaking=use_peaking,
+                                    cancelled=cancelled))
 
 
 def iter_ordered_groups(ordered, burst_gap_seconds=DEFAULT_BURST_GAP_SECONDS,
-                        similar_distance=SIMILAR_DISTANCE, max_group_size=None, use_peaking=True):
+                        similar_distance=SIMILAR_DISTANCE, max_group_size=None, use_peaking=True, peaking_cache=None,
+                        cancelled=lambda: False):
     """Streaming grouping for already time-ordered usable results."""
     current=[]
     group_id=0
     for result in ordered:
+        if cancelled():
+            return
         if not current:
             current=[result]
             continue
@@ -157,14 +165,14 @@ def iter_ordered_groups(ordered, burst_gap_seconds=DEFAULT_BURST_GAP_SECONDS,
         if same_burst:
             current.append(result)
         else:
-            yield _finalize_group(group_id,current,use_peaking)
+            yield _finalize_group(group_id,current,use_peaking,peaking_cache)
             group_id+=1
             current=[result]
     if current:
-        yield _finalize_group(group_id,current,use_peaking)
+        yield _finalize_group(group_id,current,use_peaking,peaking_cache)
 
 
-def _finalize_group(group_id: int, members: List[CullResult], use_peaking=True) -> PhotoGroup:
+def _finalize_group(group_id: int, members: List[CullResult], use_peaking=True, peaking_cache=None) -> PhotoGroup:
     best = min(members, key=_quality_key)
     if use_peaking and len(members)>1:
         # Keep model verdict, focus, exposure and framing categories intact.
@@ -179,7 +187,7 @@ def _finalize_group(group_id: int, members: List[CullResult], use_peaking=True) 
             try:
                 try: from .focus_peaking import choose_burst_focus
                 except ImportError: from focus_peaking import choose_burst_focus
-                best=choose_burst_focus(candidates,best)
+                best=choose_burst_focus(candidates,best,cache=peaking_cache)
             except Exception as e:
                 logger.warning("Burst peaking unavailable: %s",e)
     return PhotoGroup(group_id=group_id, members=members, best=best)
@@ -190,6 +198,7 @@ def annotate_results(
     burst_gap_seconds: float = DEFAULT_BURST_GAP_SECONDS,
     demote_duplicates: bool = True,
     use_peaking: bool = True,
+    cancelled=lambda: False,
 ) -> Dict[str, int]:
     """Tag each result with its burst, and optionally demote the also-rans.
 
@@ -197,13 +206,24 @@ def annotate_results(
     bad frame -- it is one the photographer probably does not need, which is a
     suggestion, not grounds for deletion.
     """
-    groups = group_photos(results, burst_gap_seconds=burst_gap_seconds,use_peaking=use_peaking)
+    groups = group_photos(results, burst_gap_seconds=burst_gap_seconds, use_peaking=use_peaking, cancelled=cancelled)
 
     bursts = 0
     demoted = 0
     near_identical = 0
 
     for group in groups:
+        if cancelled():
+            break
+        changed = [item for item in group.members if item.source_fingerprint is not None
+                   and not source_matches(item.filepath, item.source_fingerprint)]
+        if changed:
+            for item in changed:
+                item.decision = FAILED
+                item.issues = ["Photo changed after analysis; retry with the current source"]
+            for item in group.members:
+                item.metrics.burst_peaking = {}
+            continue
         counts=annotate_group(group,demote_duplicates)
         bursts+=counts["bursts"]
         demoted+=counts["demoted_to_review"]
@@ -226,10 +246,14 @@ def annotate_group(group,demote_duplicates=True):
         member.group_size=group.size
         member.is_best_of_group=member is group.best
         member.duplicate_of=None
+        member.duplicate_of_path=None
+        member.duplicate_of_fingerprint=None
         if member is group.best: continue
         distance=_hash_distance(group.best.phash,member.phash)
         if distance is not None and distance<=NEAR_IDENTICAL_DISTANCE:
             member.duplicate_of=group.best.filepath.name
+            member.duplicate_of_path=str(group.best.filepath.absolute())
+            member.duplicate_of_fingerprint=group.best.source_fingerprint
             near_identical+=1
             if demote_duplicates and member.decision==KEEP:
                 member.decision=REVIEW

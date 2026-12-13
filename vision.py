@@ -18,6 +18,9 @@ from typing import Dict, List, Optional, Tuple
 import base64
 import io
 import json
+import hashlib
+import threading
+from contextvars import ContextVar
 import logging
 import random
 import re
@@ -30,11 +33,15 @@ from PIL import Image, ImageDraw
 try:
     from .blur_detector import BlurDetector
     from .exposure import ExposureMeter
-    from .models import ImageMetrics
+    from .models import ImageMetrics, SHARPNESS_SCORES
+    from .data_validation import strict_json
+    from .telemetry import enabled, event, phase
 except ImportError:
     from blur_detector import BlurDetector
     from exposure import ExposureMeter
-    from models import ImageMetrics
+    from models import ImageMetrics, SHARPNESS_SCORES
+    from data_validation import strict_json
+    from telemetry import enabled, event, phase
 
 DEFAULT_HOST = "http://localhost:11434"
 
@@ -257,40 +264,113 @@ def validate_host(host, allow_remote=False):
     return f"{parsed.scheme}://{address}" + (f":{port}" if port is not None else "")
 
 
+MAX_ENVELOPE_BYTES = 4 * 1024 * 1024
+MAX_REPLY_BYTES = 128 * 1024
+class _OllamaSession(requests.Session):
+    def get_redirect_target(self, response):
+        # requests otherwise consumes a redirect body while preparing Response.next.
+        return None
+
+
+_transport = threading.local()
+stage_checkpoint = ContextVar("vision_stage_checkpoint", default=None)
+
+
+class InvalidModelOutput(ValueError):
+    """The service replied but the requested image judgment was unusable."""
+
+
+def canonical_model(model):
+    if not isinstance(model, str) or not model.strip() or len(model) > 256:
+        raise ValueError("Invalid Ollama model name")
+    model = model.strip()
+    return model if ":" in model.rsplit("/", 1)[-1] else model + ":latest"
+
+
 def ollama_request(host, route, *, timeout, allow_remote=False, payload=None):
     base = validate_host(host, allow_remote)
+    session = getattr(_transport, "session", None)
+    if getattr(_transport, "origin", None) != base:
+        if session is not None:
+            session.close()
+        session = _OllamaSession()
+        session.trust_env = False
+        _transport.session, _transport.origin = session, base
+    # Reuse the connection pool while keeping the checkpoint client's stateless requests.
+    session.cookies.clear()
     try:
-        with requests.Session() as session:
-            session.trust_env = False
-            response = session.request(
-                "GET" if payload is None else "POST", base + route,
-                json=payload, timeout=timeout, allow_redirects=False,
-            )
-    except (requests.ConnectionError, requests.Timeout) as e:
-        raise BackendUnavailable(f"Cannot reach Ollama at {base}: {e}") from e
-    if response.status_code in (502, 503, 504):
-        raise BackendUnavailable(f"Ollama unavailable at {base} (HTTP {response.status_code})")
-    if response.status_code != 200:
-        raise ValueError(f"Ollama API error {response.status_code}: {response.text[:300]}")
-    return response.json()
+        with session.request(
+            "GET" if payload is None else "POST", base + route, json=payload,
+            timeout=timeout, allow_redirects=False, stream=True,
+        ) as response:
+            if response.status_code == 413 and payload is not None:
+                raise InvalidModelOutput("Ollama refused this image request (HTTP 413)")
+            if response.status_code != 200:
+                raise BackendUnavailable(f"Ollama {route} at {base} returned HTTP {response.status_code}")
+            body = bytearray()
+            deadline = time.monotonic() + timeout
+            for chunk in response.iter_content(chunk_size=65536):
+                if len(body) + len(chunk) > MAX_ENVELOPE_BYTES:
+                    raise BackendUnavailable(f"Ollama {route} response exceeds the envelope limit")
+                if time.monotonic() > deadline:
+                    raise BackendUnavailable(f"Ollama {route} response exceeded its read deadline")
+                body.extend(chunk)
+            try:
+                reply = strict_json(bytes(body), MAX_ENVELOPE_BYTES)
+            except (ValueError, UnicodeError) as exc:
+                raise BackendUnavailable(f"Ollama {route} returned invalid JSON") from exc
+    except requests.RequestException as exc:
+        raise BackendUnavailable(f"Ollama {route} is unreachable at {base}: {exc}") from exc
+    if not isinstance(reply, dict) or "error" in reply:
+        raise BackendUnavailable(f"Ollama {route} returned an invalid response envelope")
+    return reply
+
+
+def _installed(host, *, timeout, allow_remote):
+    reply = ollama_request(host, "/api/tags", timeout=timeout, allow_remote=allow_remote)
+    models = reply.get("models")
+    if not isinstance(models, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("name"), str)
+        or not item["name"].strip() for item in models
+    ):
+        raise BackendUnavailable("Ollama returned an invalid model inventory")
+    return models
 
 
 def list_installed_models(host: str = DEFAULT_HOST, timeout: int = 5, *, allow_remote=False) -> List[str]:
-    return [m["name"] for m in ollama_request(
-        host, "/api/tags", timeout=timeout, allow_remote=allow_remote
-    ).get("models", [])]
+    return [item["name"] for item in _installed(host, timeout=timeout, allow_remote=allow_remote)]
 
 
 def model_fingerprint(host, model, *, allow_remote=False):
+    model = canonical_model(model)
     options = dict(timeout=10, allow_remote=allow_remote)
-    models = ollama_request(host, "/api/tags", **options)["models"]
-    digests = {m.get("digest") for m in models if model in (m.get("name"), m.get("model"))}
-    if not digests and ":" not in model:
-        return model_fingerprint(host, model + ":latest", allow_remote=allow_remote)
+    models = _installed(host, **options)
+    matching = [item for item in models if canonical_model(item["name"]) == model]
+    if not matching:
+        raise ModelChanged(f"Missing verified model {model} at {host}")
+    digests = [item.get("digest") for item in matching]
     version = ollama_request(host, "/api/version", **options).get("version")
-    if len(digests) != 1 or not all(isinstance(d, str) and d.strip() for d in digests) or not version:
-        raise VisionUnavailable(f"Missing verified model digest or server version for {model} at {host}")
-    return {"digest": digests.pop(), "server_version": version}
+    if (any(not isinstance(digest, str) or not digest.strip() or len(digest) > 256 for digest in digests)
+            or not isinstance(version, str) or not version.strip() or len(version) > 128):
+        raise BackendUnavailable(f"Missing verified model digest or server version for {model} at {host}")
+    if len(set(digests)) != 1:
+        raise ModelChanged(f"Multiple digests identify {model} at {host}")
+    return {"digest": digests[0], "server_version": version}
+
+
+def _stage_name(schema, image_count):
+    for name, known in (("overview", TRIAGE_SCHEMA), ("focus", FOCUS_SCHEMA),
+                        ("metadata", TAG_SCHEMA), ("canary", CANARY_SCHEMA)):
+        if schema is known:
+            return name
+    fields = (schema or {}).get("properties", {})
+    if "patches" in fields:
+        return "eye_focus"
+    if "best" in fields:
+        return "orientation_probe" if image_count == 1 else "orientation_confirm"
+    if "recoverable" in fields:
+        return "raw_recovery"
+    return "auxiliary"
 
 
 def _validate_json(value, schema, field="response"):
@@ -301,6 +381,8 @@ def _validate_json(value, schema, field="response"):
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"Unexpected value for {field}")
     if kind == "object":
+        if value.keys() - schema.get("properties", {}).keys():
+            raise ValueError(f"{field} contains unexpected fields")
         missing = set(schema.get("required", ())) - value.keys()
         if missing:
             raise ValueError(f"{field} is missing {', '.join(sorted(missing))}")
@@ -308,10 +390,16 @@ def _validate_json(value, schema, field="response"):
             if key in value:
                 _validate_json(value[key], spec, f"{field}.{key}")
     elif kind == "array":
-        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
+        if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", 64):
             raise ValueError(f"Wrong number of items for {field}")
         for item in value:
             _validate_json(item, schema["items"], f"{field}[]")
+    elif kind == "string":
+        value.encode("utf-8")
+        if any(ord(char) < 32 and char not in "\t\n\r" or char in "\ufffe\uffff" for char in value):
+            raise ValueError(f"{field} contains unsupported text characters")
+        if len(value) > schema.get("maxLength", 8192):
+            raise ValueError(f"{field} exceeds the string limit")
     elif kind == "integer":
         if not schema.get("minimum", value) <= value <= schema.get("maximum", value):
             raise ValueError(f"Out-of-range value for {field}")
@@ -405,7 +493,7 @@ class OllamaVisionAnalyzer:
                 "  ollama pull qwen3-vl:30b-a3b-instruct (20 GB, sharper judgement)"
             )
 
-        self._ensure_model_present()
+        self.model = canonical_model(self.model)
         self.fingerprint = self.current_fingerprint()
         if verify_vision:
             self.verify_can_see()
@@ -416,27 +504,13 @@ class OllamaVisionAnalyzer:
 
     # ------------------------------------------------------------------ setup
 
-    def _ensure_model_present(self):
-        try:
-            installed = list_installed_models(self.host, allow_remote=self.allow_remote)
-        except Exception as e:
-            raise VisionUnavailable(f"Cannot reach Ollama at {self.host}: {e}") from e
-
-        if self.model not in installed and self.model + ":latest" not in installed:
-            base = self.model.split(":")[0]
-            near = [m for m in installed if m.split(":")[0] == base]
-            hint = f" Installed builds of {base}: {', '.join(near)}." if near else ""
-            raise VisionUnavailable(
-                f"Model '{self.model}' is not installed.{hint}\n"
-                f"Pull it with: ollama pull {self.model}"
-            )
-
     def current_fingerprint(self):
         return model_fingerprint(self.host, self.model, allow_remote=self.allow_remote)
 
     def check_model(self):
         try:
-            current = self.current_fingerprint()
+            with phase("model_identity"):
+                current = self.current_fingerprint()
         except BackendUnavailable:
             raise
         except VisionUnavailable as e:
@@ -478,9 +552,11 @@ class OllamaVisionAnalyzer:
 
         try:
             raw = self._generate(prompt, [self._encode(image, 512)], CANARY_SCHEMA, timeout=90)
-            answer = json.loads(raw)
+            answer = strict_json(raw, MAX_REPLY_BYTES)
             _validate_json(answer, CANARY_SCHEMA)
-        except Exception as e:
+        except BackendUnavailable:
+            raise
+        except (ValueError, UnicodeError) as e:
             raise ModelCannotSee(
                 f"Vision check on '{self.model}' failed: {e}\n"
                 "The model did not return a usable answer for a trivial test image."
@@ -505,15 +581,15 @@ class OllamaVisionAnalyzer:
 
     def _encode(self, image: Image.Image, max_edge: int) -> str:
         """JPEG-and-base64 a copy of the image. Never mutates the caller's image."""
-        working = image.copy()
-        if working.mode != "RGB":
-            working = working.convert("RGB")
-        if max_edge:
-            working.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-
-        buffer = io.BytesIO()
-        working.save(buffer, format="JPEG", quality=90)
-        return base64.b64encode(buffer.getvalue()).decode()
+        with phase("jpeg_encode"):
+            working = image if image.mode == "RGB" else image.convert("RGB")
+            if max_edge and max(working.size) > max_edge:
+                if working is image:
+                    working = image.copy()
+                working.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            with io.BytesIO() as buffer:
+                working.save(buffer, format="JPEG", quality=90)
+                return base64.b64encode(buffer.getbuffer()).decode()
 
     def _centre_crop(self, image: Image.Image, size: int = DETAIL_CROP) -> Optional[Image.Image]:
         """A 100% crop from the middle of the full-resolution frame."""
@@ -547,45 +623,97 @@ class OllamaVisionAnalyzer:
             payload["format"] = schema
 
         try:
-            from .telemetry import photo, enabled, event
+            from .telemetry import photo
         except ImportError:
-            from telemetry import photo, enabled, event
-        stage=next((name for name,known in (("overview",TRIAGE_SCHEMA),("focus",FOCUS_SCHEMA),("metadata",TAG_SCHEMA),("canary",CANARY_SCHEMA)) if schema is known),"auxiliary")
-        if schema and "context_focus" in schema.get("properties",{}) and "patches" in schema.get("properties",{}): stage="focus"
-        start_ns=time.time_ns()
+            from telemetry import photo
+        stage = _stage_name(schema, len(images))
+        start_ns = time.time_ns()
         started = time.monotonic()
         if enabled.get():
-            event("request_start",stage=stage,request_id=start_ns,images=len(images))
-        data = ollama_request(
-            self.host, "/api/generate", payload=payload, timeout=timeout or self.timeout,
-            allow_remote=getattr(self, "allow_remote", False),
-        )
+            event("request_start", stage=stage, request_id=start_ns, images=len(images))
+        # Ollama exposes a mutable tag and a name in its response. Observe the
+        # digest/version at each request boundary rather than only per photograph.
+        if hasattr(self, "fingerprint"):
+            self.check_model()
+        with phase("http_generate", stage=stage, request_id=start_ns):
+            data = ollama_request(
+                self.host, "/api/generate", payload=payload, timeout=timeout or self.timeout,
+                allow_remote=getattr(self, "allow_remote", False),
+            )
+        reported = data.get("model")
+        if not isinstance(reported, str) or not reported.strip() or len(reported) > 256:
+            raise BackendUnavailable("Ollama generation envelope has no valid model name")
+        if canonical_model(reported) != canonical_model(self.model):
+            raise ModelChanged(f"Ollama reported a different model for {stage}")
+        if "model_digest" in data and hasattr(self, "fingerprint"):
+            if data["model_digest"] != self.fingerprint["digest"]:
+                raise ModelChanged(f"Ollama reported a different digest for {stage}")
+        if type(data.get("done")) is not bool or not isinstance(data.get("done_reason"), str):
+            raise BackendUnavailable("Ollama generation envelope has no completion status")
+        if not data["done"] or data["done_reason"] != "stop":
+            raise InvalidModelOutput(f"Ollama did not complete {stage} normally")
+        raw = data.get("response")
+        if not isinstance(raw, str):
+            raise BackendUnavailable("Ollama generation envelope has no text response")
+        try:
+            raw_size = len(raw.encode("utf-8"))
+        except UnicodeError as exc:
+            raise InvalidModelOutput(f"Ollama {stage} response contains invalid Unicode") from exc
+        if raw_size > MAX_REPLY_BYTES:
+            raise InvalidModelOutput(f"Ollama {stage} response exceeds the text limit")
+        if hasattr(self, "fingerprint"):
+            self.check_model()
         end_ns=time.time_ns()
         self.logger.info("MODEL_TIMING %s",json.dumps({
             "stage":stage,"photo":photo.get(),"start_epoch_ns":start_ns,"end_epoch_ns":end_ns,"wall_ms":round((time.monotonic()-started)*1000),
-            "images":len(images),"prompt_tokens":data.get("prompt_eval_count"),
-            "output_tokens":data.get("eval_count"),
-            **{k.replace("_duration","_ms"):round(data[k]/1e6,2) for k in ("total_duration","load_duration","prompt_eval_duration","eval_duration") if isinstance(data.get(k),(int,float))}
+            "images":len(images),
+            **{name: data[key] for name, key in (("prompt_tokens", "prompt_eval_count"), ("output_tokens", "eval_count"))
+               if type(data.get(key)) is int and 0 <= data[key] <= 2**31-1},
+            **{k.replace("_duration","_ms"):round(data[k]/1e6,2) for k in ("total_duration","load_duration","prompt_eval_duration","eval_duration") if type(data.get(k)) is int and 0 <= data[k] <= 2**63-1}
         },separators=(",",":")))
-        return data.get("response", "").strip()
+        return raw.strip()
 
     def _generate_json(self, prompt: str, images: List[str], schema: Dict) -> Dict:
+        checkpoint = stage_checkpoint.get()
+        stage = _stage_name(schema, len(images))
+        if checkpoint is not None:
+            digest = hashlib.sha256(json.dumps(
+                [1, self.model, self.context_tokens, prompt, schema], sort_keys=True
+            ).encode())
+            for image in images:
+                digest.update(b"\0")
+                digest.update(image.encode("ascii"))
+            key = digest.hexdigest()
+            cached = checkpoint.load(stage, key)
+            if cached is not None:
+                try:
+                    value = strict_json(cached, MAX_REPLY_BYTES)
+                    self._validate_reply(value, schema, len(images))
+                except (ValueError, UnicodeError):
+                    self.logger.warning("Ignoring invalid checkpoint for %s", stage)
+                else:
+                    if enabled.get():
+                        event("stage_checkpoint_hit", stage=stage)
+                    return value
         raw = self._generate(prompt, images, schema)
         try:
-            value = json.loads(raw)
-        except json.JSONDecodeError as e:
-            # Structured output should make this impossible, but a truncated response
-            # can still arrive. Surfacing it beats silently substituting neutral scores.
-            raise ValueError(f"Model returned unparseable JSON: {raw[:300]}") from e
+            value = strict_json(raw, MAX_REPLY_BYTES)
+            self._validate_reply(value, schema, len(images))
+        except (ValueError, UnicodeError) as exc:
+            raise InvalidModelOutput(f"Invalid {stage} judgment: {exc}") from exc
+        if checkpoint is not None:
+            checkpoint.save(stage, key, raw)
+        return value
 
+    @staticmethod
+    def _validate_reply(value, schema, image_count):
         _validate_json(value, schema)
         if schema is TAG_SCHEMA and not value["description"].strip():
             raise ValueError("Model returned an empty description")
         if "patches" in schema["properties"]:
             ids = [patch["patch"] for patch in value["patches"]]
-            if len(set(ids)) != len(ids) or any(patch >= len(images) for patch in ids):
-                raise ValueError("Model returned duplicate or unsent patch IDs")
-        return value
+            if sorted(ids) != list(range(1, image_count)):
+                raise ValueError("Model must return exactly one record for each sent eye patch")
 
     def _views(self, image: Image.Image) -> List[str]:
         views = [self._encode(image, OVERVIEW_EDGE)]
@@ -598,10 +726,10 @@ class OllamaVisionAnalyzer:
     # ------------------------------------------------------------------ analysis
 
     @staticmethod
-    def subject_crop(image: Image.Image, box) -> Optional[Image.Image]:
+    def subject_bounds(image: Image.Image, box):
         """Validate normalized model coordinates; never silently use the centre."""
         if not isinstance(box, list) or len(box) != 4 or any(
-            not isinstance(v, int) or not 0 <= v <= 1000 for v in box
+            type(v) is not int or not 0 <= v <= 1000 for v in box
         ):
             return None
         x0, y0, x1, y1 = box
@@ -609,23 +737,40 @@ class OllamaVisionAnalyzer:
             return None
         w, h = image.size
         bounds = (int(x0*w/1000), int(y0*h/1000), int(x1*w/1000), int(y1*h/1000))
-        crop = image.crop(bounds)
-        return crop if min(crop.size) >= 32 else None
+        return bounds if min(bounds[2] - bounds[0], bounds[3] - bounds[1]) >= 32 else None
 
-    def prepare_visual(self, image: Image.Image):
+    @staticmethod
+    def subject_crop(image: Image.Image, box) -> Optional[Image.Image]:
+        bounds = OllamaVisionAnalyzer.subject_bounds(image, box)
+        return image.crop(bounds) if bounds is not None else None
+
+    def prepare_visual(self, image: Image.Image, *, gray=None):
         """CPU-only work: identical overview bytes and measurements, reusable per photo."""
-        return (self._encode(image, OVERVIEW_EDGE),
-                self.blur_detector.measure(image), self.exposure_meter.measure(image))
+        gray = (image if image.mode == "L" else image.convert("L")) if gray is None else gray
+        with phase("measure_visual"):
+            sharpness = self.blur_detector.measure(gray)
+            exposure = self.exposure_meter.measure(gray)
+        return self._encode(image, OVERVIEW_EDGE), sharpness, exposure
 
     def focus_inputs(self,image,data):
         box = data.get("subject_box")
-        detail_boxes = [b for b in (data.get("detail_boxes") or [])[:3] if self.subject_crop(image,b) is not None]
-        if self.subject_crop(image,box) is not None and detail_boxes:
-            all_boxes=[box]+detail_boxes
-            box=[min(b[0] for b in all_boxes),min(b[1] for b in all_boxes),
-                 max(b[2] for b in all_boxes),max(b[3] for b in all_boxes)]
-        crop = self.subject_crop(image, box)
-        if self.use_detail_crop and crop is not None:
+        if self.subject_bounds(image, box) is None:
+            return None, [], [], ""
+        detail_boxes = []
+        for detail in (data.get("detail_boxes") or [])[:3]:
+            if self.subject_bounds(image, detail) is None:
+                continue
+            overlap = (max(0, min(box[2], detail[2]) - max(box[0], detail[0]))
+                       * max(0, min(box[3], detail[3]) - max(box[1], detail[1])))
+            area = (detail[2] - detail[0]) * (detail[3] - detail[1])
+            if overlap >= .6 * area:
+                detail_boxes.append(detail)
+        if detail_boxes:
+            all_boxes = [box] + detail_boxes
+            box = [min(b[0] for b in all_boxes), min(b[1] for b in all_boxes),
+                   max(b[2] for b in all_boxes), max(b[3] for b in all_boxes)]
+        if self.use_detail_crop:
+            crop = self.subject_crop(image, box)
             # Show the subject in context and in detail. A wide subject may not fit
             # into a single pixel-level crop, so inspect overlapping detail patches.
             views = [self._encode(crop, 1536)]
@@ -650,31 +795,31 @@ class OllamaVisionAnalyzer:
             return box,detail_boxes,views,prompt
         return box,detail_boxes,[],""
 
-    def triage(self, image: Image.Image, capture_settings=None, prepared_visual=None, eye_geometry=None) -> ImageMetrics:
-        """Full-frame judgment followed by an independent subject-focused pass."""
-        try:
-            from .capture_settings import capture_context
-        except ImportError:
-            from capture_settings import capture_context
-        context = capture_context(capture_settings)
-        overview, cv_stats, exposure_stats = prepared_visual if prepared_visual is not None else self.prepare_visual(image)
-        data = self._generate_json(TRIAGE_PROMPT.format(views=VIEWS_SINGLE) + context, [overview], TRIAGE_SCHEMA)
-        box,detail_boxes,views,prompt=self.focus_inputs(image,data)
-        eye_evidence=[]
+    def _focus(self, image, overview, context, eye_geometry):
+        data = dict(overview)
+        subject = data.get("subject_box")
+        subject = subject if self.subject_bounds(image, subject) is not None else None
+        eye_evidence = []
+        targeted = None
         if eye_geometry and self.use_detail_crop:
             try:
                 from .eye_focus import eye_views, assess_eye_focus
             except ImportError:
                 from eye_focus import eye_views, assess_eye_focus
-            targeted=eye_views(self,image,data.get("subject_box"),data.get("subject",""),eye_geometry)
-            if targeted is not None:
-                views,prompt,eye_evidence=targeted
-        crop_valid=bool(views)
+            with phase("eye_views"):
+                targeted = eye_views(self, image, subject, data.get("subject", ""), eye_geometry)
+        if targeted is not None:
+            views, prompt, eye_evidence = targeted
+            focus_box, detail_boxes = subject, []
+        else:
+            with phase("normal_focus_views"):
+                focus_box, detail_boxes, views, prompt = self.focus_inputs(image, data)
         focus_reason = ""
-        if self.use_detail_crop and crop_valid:
-            focus = assess_eye_focus(self,views,prompt,eye_evidence) if eye_evidence else self._generate_json(prompt + context, views, FOCUS_SCHEMA)
+        if self.use_detail_crop and views:
+            focus = (assess_eye_focus(self, views, prompt, eye_evidence) if eye_evidence
+                     else self._generate_json(prompt + context, views, FOCUS_SCHEMA))
             data["subject_sharpness"] = focus.get("subject_sharpness", "uncertain")
-            if data["subject_sharpness"] not in FOCUS_SCHEMA["properties"]["subject_sharpness"]["enum"]:
+            if data["subject_sharpness"] not in SHARPNESS_SCORES:
                 data["subject_sharpness"] = "uncertain"
             focus_reason = str(focus.get("reason", ""))
         elif self.use_detail_crop:
@@ -683,20 +828,49 @@ class OllamaVisionAnalyzer:
         if data.get("exposure") in ("badly_under", "badly_over") and data.get("subject_sharpness") in ("soft", "unusable"):
             data["subject_sharpness"] = "uncertain"
             focus_reason = "Severe exposure limits independent optical focus assessment; softness may reflect poor visibility."
-        # Remove stale focus claims from the overview; the detailed pass owns focus.
         if self.use_detail_crop:
-            data["technical_issues"] = [i for i in data.get("technical_issues", [])
-                if not any(t in str(i).lower() for t in ("blur", "focus", "camera shake", "softness"))]
-        # The experimental eye evidence is for review, not a new route to rejection.
+            data["technical_issues"] = [issue for issue in data.get("technical_issues", [])
+                if not any(term in issue.lower() for term in ("blur", "focus", "camera shake", "softness"))]
         if eye_evidence and data.get("verdict") == "delete":
             data["verdict"] = "review"
         if data.get("subject_sharpness") in ("soft", "unusable", "uncertain") and data.get("verdict") == "keep":
             data["verdict"] = "review"
+        return data, dict(subject_box=subject, focus_context_box=focus_box, focus_detail_boxes=detail_boxes,
+                          focus_reason=focus_reason, eye_focus=eye_evidence)
+
+    def refresh_focus(self, image, previous, geometry):
+        try:
+            from .capture_settings import capture_context
+        except ImportError:
+            from capture_settings import capture_context
+        overview = previous.overview
+        _validate_json(overview, TRIAGE_SCHEMA)
+        data, evidence = self._focus(image, overview, capture_context(previous.capture_settings), geometry)
+        scores = ImageMetrics.from_triage(data)
+        for key, value in evidence.items():
+            setattr(previous, key, value)
+        previous.verdict = scores.verdict
+        previous.subject_sharpness = scores.subject_sharpness
+        previous.blur_score = scores.blur_score
+        previous.overall_quality = round(
+            .55 * scores.blur_score + .30 * previous.exposure_score + .15 * previous.composition_score, 3
+        )
+
+    def triage(self, image: Image.Image, capture_settings=None, prepared_visual=None, eye_geometry=None) -> ImageMetrics:
+        """Full-frame judgment followed by an independent subject-focused pass."""
+        try:
+            from .capture_settings import capture_context
+        except ImportError:
+            from capture_settings import capture_context
+        context = capture_context(capture_settings)
+        overview, cv_stats, exposure_stats = prepared_visual if prepared_visual is not None else self.prepare_visual(image)
+        judgment = self._generate_json(TRIAGE_PROMPT.format(views=VIEWS_SINGLE) + context, [overview], TRIAGE_SCHEMA)
+        data, evidence = self._focus(image, judgment, context, eye_geometry)
         metrics = ImageMetrics.from_triage(data, cv_sharpness=cv_stats.get("sharpness_score"), exposure_stats=exposure_stats)
+        metrics.overview = judgment
         metrics.cv_normalized_sharpness = cv_stats.get("normalized_sharpness_score")
-        metrics.subject_box = box if self.subject_crop(image,box) is not None else None
-        metrics.focus_reason = focus_reason
-        metrics.eye_focus = eye_evidence
+        for key, value in evidence.items():
+            setattr(metrics, key, value)
         metrics.capture_settings = dict(capture_settings or {})
         orientation=data.get("orientation","unknown")
         suspect=(orientation in ("rotate_cw","rotate_ccw","rotate_180") or
@@ -706,7 +880,8 @@ class OllamaVisionAnalyzer:
         metrics.orientation=orientation if orientation=="upright" else "unknown"
         if suspect:
             try: metrics.orientation=self.check_orientation(image)
-            except Exception: pass
+            except InvalidModelOutput as exc:
+                self.logger.warning("Orientation judgment unavailable: %s", exc)
         return metrics
 
     def check_orientation(self,image):
@@ -715,8 +890,10 @@ class OllamaVisionAnalyzer:
         proposed=first.get("best")
         if proposed==0: return "upright"
         if proposed not in (1,2,3): return "unknown"
-        variants=[image,image.transpose(Image.Transpose.ROTATE_270),image.transpose(Image.Transpose.ROTATE_90),image.transpose(Image.Transpose.ROTATE_180)]
-        reply=self._generate_json("These are four rotations of exactly the same photo in this order: 0 original, 1 clockwise 90 degrees, 2 counterclockwise 90 degrees, 3 upside down. Which is physically upright based on gravity, sky, people and buildings? If uncertain choose 4. Do not correct a merely tilted horizon.",[self._encode(i,640) for i in variants],schema)
+        views = [self._encode(image, 640)]
+        for rotation in (Image.Transpose.ROTATE_270, Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_180):
+            views.append(self._encode(image.transpose(rotation), 640))
+        reply=self._generate_json("These are four rotations of exactly the same photo in this order: 0 original, 1 clockwise 90 degrees, 2 counterclockwise 90 degrees, 3 upside down. Which is physically upright based on gravity, sky, people and buildings? If uncertain choose 4. Do not correct a merely tilted horizon.",views,schema)
         if reply.get("best")!=proposed: return "unknown"
         return {1:"rotate_cw",2:"rotate_ccw",3:"rotate_180"}[proposed]
 
@@ -728,11 +905,12 @@ class OllamaVisionAnalyzer:
         """Archive description and keywords. Best-effort: metadata is not worth a crash."""
         try:
             data = self._generate_json(TAG_PROMPT, [overview if overview is not None else self._encode(image, OVERVIEW_EDGE)], TAG_SCHEMA)
-        except Exception as e:
+        except InvalidModelOutput as e:
             self.logger.warning(f"Tagging pass failed: {e}")
             return "", []
 
-        return str(data.get("description", "")).strip(), _clean_keywords(data.get("keywords", []))
+        description = str(data.get("description", "")).strip()
+        return description, _clean_keywords(data.get("keywords", []), description=description)
 
     def analyze(self, image: Image.Image, with_tags: bool = True, capture_settings=None, prepared_visual=None, eye_geometry=None) -> ImageMetrics:
         """Full analysis: triage, targeted focus, then tagging if enabled."""
@@ -747,25 +925,13 @@ class OllamaVisionAnalyzer:
         return metrics
 
 
-def _clean_keywords(raw: List, limit: int = 10) -> List[str]:
-    """Normalise model keywords into something a photo app can search.
-
-    Models mix conventions within a single shoot -- the same subject came back as
-    "ice cream" for one frame and "ice_cream" for the next, which a catalogue treats as
-    two unrelated tags. Underscores and hyphens become spaces, and duplicates that
-    collapse to the same text are dropped.
-    """
-    cleaned: List[str] = []
-    seen = set()
-
-    for item in raw:
-        keyword = " ".join(str(item).replace("_", " ").replace("-", " ").split()).lower()
-        keyword = keyword.strip(" .,;:!?\"'")
-        if keyword and keyword not in seen:
-            seen.add(keyword)
-            cleaned.append(keyword)
-
-    return cleaned[:limit]
+def _clean_keywords(raw: List, limit: int = 10, description: str = "") -> List[str]:
+    """Normalize generated tags to a small, conservative shared vocabulary."""
+    try:
+        from .keyword_normalization import normalize_keywords
+    except ImportError:
+        from keyword_normalization import normalize_keywords
+    return normalize_keywords(raw, description=description, limit=limit)
 
 
 def self_test(model: Optional[str] = None, host: str = DEFAULT_HOST) -> bool:

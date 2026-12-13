@@ -3,12 +3,16 @@ import contextvars
 from contextlib import contextmanager
 import json
 import logging
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import shutil
 import subprocess
 import threading
 import time
+
+try:
+    from .safe_output import exclusive_log
+except ImportError:
+    from safe_output import exclusive_log
 
 photo = contextvars.ContextVar("telemetry_photo", default=None)
 enabled = contextvars.ContextVar("telemetry_enabled", default=False)
@@ -37,6 +41,46 @@ def span(kind, path, active=False):
         photo.reset(token)
 
 
+@contextmanager
+def phase(kind, **fields):
+    if not enabled.get():
+        yield
+        return
+    started = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        event(kind, duration_ms=(time.monotonic_ns() - started) / 1e6, **fields)
+
+
+class BoundedLog(logging.StreamHandler):
+    def __init__(self, path, limit):
+        super().__init__(exclusive_log(path))
+        self.remaining = limit
+        self.limit_reached = False
+
+    def emit(self, record):
+        try:
+            message = self.format(record) + self.terminator
+            self.remaining -= len(message.encode("utf-8"))
+            if self.remaining >= 0:
+                self.stream.write(message)
+                self.flush()
+            elif not self.limit_reached:
+                self.stream.write("PhotoCuller log size limit reached; further records omitted.\n")
+                self.flush()
+                self.limit_reached = True
+        except Exception:
+            self.handleError(record)
+
+    def close(self):
+        try:
+            self.stream.close()
+        finally:
+            super().close()
+
+
+
 class HardwareMonitor:
     """Sample macmon every 100ms; retain compact timestamped JSONL, not full core dumps."""
     def __init__(self, path, interval=100, executable=None):
@@ -48,8 +92,7 @@ class HardwareMonitor:
         self.error = None
         self.samples = 0
         self.stopping = False
-        self.handler = RotatingFileHandler(self.path, maxBytes=16*1024*1024,
-                                           backupCount=3, encoding="utf-8")
+        self.handler = BoundedLog(self.path, 64 * 1024 * 1024)
         self.handler.setFormatter(logging.Formatter("%(message)s"))
 
     @staticmethod
@@ -83,6 +126,9 @@ class HardwareMonitor:
                     self.handler.handle(logging.LogRecord(
                         "hardware", logging.INFO, "", 0,
                         json.dumps(row, separators=(",", ":")), (), None))
+                    if self.handler.limit_reached:
+                        self.error = "Hardware log size limit reached"
+                        return
                     self.samples += 1
                 except (ValueError, TypeError, KeyError) as exc:
                     self.error = str(exc)

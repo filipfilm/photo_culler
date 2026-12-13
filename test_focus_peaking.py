@@ -20,11 +20,13 @@ def test_burst_tie_break_only_for_comparable_images(tmp_path):
     from models import CullResult,ImageMetrics
     from grouping import group_photos,annotate_results
     from sidecars import culler_keywords
+    from provenance import source_fingerprint
     def photo(name,img,cv):
         p=tmp_path/name;img.save(p)
         m=ImageMetrics.from_triage(dict(subject_sharpness="acceptable",exposure="good",framing="fine"),cv_sharpness=cv)
         m.subject_box=[0,0,1000,1000]
-        return CullResult(p,"Keep",.9,m,capture_time=datetime(2026,1,1),capture_time_source="capture",phash="1234567890abcdef")
+        return CullResult(p,"Keep",.9,m,capture_time=datetime(2026,1,1),capture_time_source="capture",phash="1234567890abcdef",
+                          source_fingerprint=source_fingerprint(p))
     rng=np.random.default_rng(42)
     im=Image.fromarray(np.tile(np.repeat([40,210]*16,8),(256,1)).astype(np.uint8))
     # Mild blur preserves enough textured edge support for comparison.

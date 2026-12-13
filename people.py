@@ -5,24 +5,30 @@ import argparse
 import hashlib
 import io
 import json
-import sqlite3
 import time
 import numpy as np
 import cv2
 from PIL import Image, ImageOps
 try:
+    from .database_output import ROLE_IDS, database_path, initialize_database
+    from .telemetry import enabled, phase, span
     from .extractor import RawThumbnailExtractor
     from .batch import DEFAULT_EXTENSIONS
     from .provenance import source_fingerprint, source_matches, SourceChanged
 except ImportError:
+    from database_output import ROLE_IDS, database_path, initialize_database
+    from telemetry import enabled, phase, span
     from extractor import RawThumbnailExtractor
     from batch import DEFAULT_EXTENSIONS
     from provenance import source_fingerprint, source_matches, SourceChanged
 
 BASE = Path.home() / "Library/Application Support/PhotoCuller"
 MODELS = BASE / "face_models"
-VERSION = "yunet2023-sface2021-v3"
-DEFAULT_DB = BASE / "people.sqlite3"
+_PIXEL_CAPABILITIES = RawThumbnailExtractor(enrich_exif=False).capabilities(metadata=False)
+VERSION = "yunet2023-sface2021-v4-" + hashlib.sha256(
+    json.dumps(_PIXEL_CAPABILITIES, sort_keys=True).encode()
+).hexdigest()[:16]
+DEFAULT_DB = BASE / ("people_archive.sqlite3" if (BASE / "people_archive.sqlite3").exists() else "people.sqlite3")
 THRESHOLD = .62
 MARGIN = .08
 MIN_FACE = 32
@@ -62,15 +68,19 @@ class FaceGeometryDetector:
         # Multiscale detection, with stronger evidence for small isolated boxes.
         candidates=[]
         dimensions=set()
-        for edge in (640,1024,2048):
-            view=image.convert("RGB")
-            view.thumbnail((edge,edge),Image.Resampling.LANCZOS)
-            w,h=view.size
-            if (w,h) in dimensions:
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        for edge in (640, 1024, 2048):
+            view = rgb
+            if max(rgb.size) > edge:
+                view = rgb.copy()
+                view.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+            w, h = view.size
+            if (w, h) in dimensions:
                 continue
-            dimensions.add((w,h))
-            self.det.setInputSize((w,h))
-            _,rows=self.det.detect(cv2.cvtColor(np.asarray(view),cv2.COLOR_RGB2BGR))
+            dimensions.add((w, h))
+            self.det.setInputSize((w, h))
+            with phase("face_detection", edge=edge, width=w, height=h):
+                _, rows = self.det.detect(cv2.cvtColor(np.asarray(view), cv2.COLOR_RGB2BGR))
             if rows is None: continue
             for row in rows:
                 if not np.isfinite(row).all() or min(row[2:4])<MIN_FACE: continue
@@ -99,23 +109,26 @@ class FaceAnalyzer(FaceGeometryDetector):
         self.rec=cv2.FaceRecognizerSF.create(str(f),"")
 
     def analyze(self, image):
-        image=image.convert("RGB")
-        faces=self.detect_boxes(image)
-        w,h=image.size
-        sx=sy=1.0
-        full=cv2.cvtColor(np.asarray(image),cv2.COLOR_RGB2BGR)
+        image = image if image.mode == "RGB" else image.convert("RGB")
+        faces = self.detect_boxes(image)
+        if not faces:
+            return []
+        w, h = image.size
+        full = None
         out=[]
         for norm in sorted(faces,key=lambda a:(float(a[0]),float(a[1]))):
             row=norm.copy()
             row[:14:2]*=w; row[1:14:2]*=h
             x,y,bw,bh=map(float,row[:4])
-            scaled=row.copy()
-            aligned = self.rec.alignCrop(full, scaled)
-            feat = unit(self.rec.feature(aligned))
-            x0,y0=max(0,int((x-.15*bw)*sx)),max(0,int((y-.18*bh)*sy))
-            x1,y1=min(image.width,int((x+1.15*bw)*sx)),min(image.height,int((y+1.18*bh)*sy))
-            if x1<=x0 or y1<=y0:
+            x0, y0 = max(0, int(x-.15*bw)), max(0, int(y-.18*bh))
+            x1, y1 = min(w, int(x+1.15*bw)), min(h, int(y+1.18*bh))
+            if x1 <= x0 or y1 <= y0:
                 continue
+            if full is None:
+                full = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+            with phase("face_embedding"):
+                aligned = self.rec.alignCrop(full, row)
+                feat = unit(self.rec.feature(aligned))
             crop=image.crop((x0,y0,x1,y1))
             crop.thumbnail((200,200), Image.Resampling.LANCZOS)
             gray=cv2.cvtColor(aligned,cv2.COLOR_BGR2GRAY)
@@ -127,12 +140,14 @@ class FaceAnalyzer(FaceGeometryDetector):
 
 class Catalogue:
     def __init__(self,path=DEFAULT_DB):
-        self.path=Path(path).expanduser()
-        self.path.parent.mkdir(parents=True,exist_ok=True)
-        self.db=sqlite3.connect(self.path,timeout=30)
-        self.path.chmod(0o600)
+        self.path = database_path(path)
+        with initialize_database(self.path, "people") as (self.db, _):
+            self._initialize()
+            self.reload()
+
+    def _initialize(self):
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS photos(id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,
             mtime INTEGER NOT NULL,size INTEGER NOT NULL,version TEXT NOT NULL);
@@ -143,6 +158,10 @@ class Catalogue:
         CREATE INDEX IF NOT EXISTS face_group ON faces(group_id);
         CREATE INDEX IF NOT EXISTS face_photo ON faces(photo_id);
         CREATE INDEX IF NOT EXISTS face_name ON faces(confirmed_name);
+        CREATE TABLE IF NOT EXISTS current_geometry (
+            photo_id INTEGER PRIMARY KEY REFERENCES photos(id), source_fingerprint TEXT NOT NULL,
+            version TEXT NOT NULL, observations TEXT NOT NULL
+        );
         """)
         # Serialize schema checks with other openers. Legacy rows remain available
         # for identity review but lack the source proof required for focus reuse.
@@ -155,33 +174,62 @@ class Catalogue:
             self.db.execute("CREATE TABLE IF NOT EXISTS face_sequence (last_id INTEGER NOT NULL)")
             self.db.execute("""INSERT INTO face_sequence SELECT (SELECT COALESCE(MAX(id),0) FROM faces)
                 WHERE NOT EXISTS (SELECT 1 FROM face_sequence)""")
-        self.reload()
+        self.db.execute(f"PRAGMA application_id={ROLE_IDS['people']}")
+        if self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            raise ValueError(f"People database requires WAL support: {self.path}")
 
     def reload(self):
         self._data_version = self.db.execute("PRAGMA data_version").fetchone()[0]
-        # Only unnamed groups accept automatic similarity suggestions.
-        rows=self.db.execute("SELECT f.group_id,f.feature FROM faces f JOIN groups g ON f.group_id=g.id WHERE g.label IS NULL ORDER BY f.group_id")
-        sums={}; counts={}
-        for gid,raw in rows:
-            vec=np.frombuffer(raw,dtype=np.float32)
-            sums[gid]=sums.get(gid,0)+vec
-            counts[gid]=counts.get(gid,0)+1
-        self.ids=list(sums)
-        self.counts=[counts[g] for g in self.ids]
-        self._indices={g:i for i,g in enumerate(self.ids)}
-        self._matrix=np.empty((max(256,2*len(self.ids)),128),np.float32)
-        for i,g in enumerate(self.ids): self._matrix[i]=unit(sums[g])
+        rows = self.db.execute("""SELECT f.group_id,f.feature FROM faces f JOIN groups g ON f.group_id=g.id
+            WHERE g.label IS NULL ORDER BY f.group_id,f.id""")
+        sums, counts = {}, {}
+        for gid, raw in rows:
+            vector = np.frombuffer(raw, dtype=np.float32)
+            sums[gid] = sums[gid] + vector if gid in sums else vector.copy()
+            counts[gid] = counts.get(gid, 0) + 1
+        self.ids = list(sums)
+        self.counts = [counts[gid] for gid in self.ids]
+        self._indices = {gid: index for index, gid in enumerate(self.ids)}
+        self._sums = np.empty((max(256, 2 * len(self.ids)), 128), np.float32)
+        self._matrix = np.empty_like(self._sums)
+        for index, gid in enumerate(self.ids):
+            self._sums[index] = sums[gid]
+            self._matrix[index] = unit(sums[gid])
 
-    def _append_group(self,gid,v):
-        i=len(self.ids)
-        if i==len(self._matrix):
-            larger=np.empty((len(self._matrix)*2,128),np.float32)
-            larger[:i]=self._matrix
-            self._matrix=larger
+    def _append_group(self, gid, vector, count=1):
+        index = len(self.ids)
+        if index == len(self._matrix):
+            larger = np.empty((index * 2, 128), np.float32)
+            sums = np.empty_like(larger)
+            larger[:index] = self._matrix
+            sums[:index] = self._sums
+            self._matrix, self._sums = larger, sums
         self.ids.append(gid)
-        self.counts.append(1)
-        self._indices[gid]=i
-        self._matrix[i]=v
+        self.counts.append(count)
+        self._indices[gid] = index
+        self._sums[index] = vector
+        self._matrix[index] = unit(vector)
+
+    def _remove_group(self, gid):
+        index = self._indices.pop(gid)
+        last_id = self.ids.pop()
+        last_count = self.counts.pop()
+        if index < len(self.ids):
+            self.ids[index] = last_id
+            self.counts[index] = last_count
+            self._indices[last_id] = index
+            self._matrix[index] = self._matrix[len(self.ids)]
+            self._sums[index] = self._sums[len(self.ids)]
+
+    def _recount_group(self, gid):
+        self._remove_group(gid)
+        total, count = None, 0
+        for (raw,) in self.db.execute("SELECT feature FROM faces WHERE group_id=? ORDER BY id", (gid,)):
+            vector = np.frombuffer(raw, dtype=np.float32)
+            total = vector.copy() if total is None else total + vector
+            count += 1
+        if count:
+            self._append_group(gid, total, count)
 
     def _suggest(self, v, used):
         if not len(self.ids):
@@ -196,16 +244,25 @@ class Catalogue:
         first=float(scores[best]);scores[best]=-np.inf
         if first-float(np.max(scores))<MARGIN:
             return None
-        if self.db.execute("SELECT label FROM groups WHERE id=?", (self.ids[best],)).fetchone()[0] is not None:
-            return None
         return best
 
     def already_scanned(self, path, fingerprint=None):
         fingerprint = fingerprint if fingerprint is not None else source_fingerprint(path)
         return self.db.execute(
-            "SELECT 1 FROM photos WHERE path=? AND source_fingerprint=? AND version=?",
-            (str(path.resolve()), fingerprint, VERSION),
+            """SELECT 1 FROM photos p WHERE p.path=? AND (
+                (p.source_fingerprint=? AND p.version=?) OR EXISTS (
+                    SELECT 1 FROM current_geometry g WHERE g.photo_id=p.id
+                        AND g.source_fingerprint=? AND g.version=?
+                        AND EXISTS (SELECT 1 FROM faces f WHERE f.photo_id=p.id AND f.confirmed_name IS NOT NULL)
+                ))""",
+            (str(path.resolve()), fingerprint, VERSION, fingerprint, VERSION),
         ).fetchone() is not None
+
+    def stale_named(self, path, fingerprint):
+        return self.db.execute("""SELECT 1 FROM photos p WHERE p.path=?
+            AND (p.source_fingerprint IS NOT ? OR p.version<>?)
+            AND EXISTS (SELECT 1 FROM faces f WHERE f.photo_id=p.id AND f.confirmed_name IS NOT NULL)""",
+            (str(path.resolve()), fingerprint, VERSION)).fetchone() is not None
 
     def add_photo(self, path, faces, *, fingerprint):
         resolved = str(path.resolve())
@@ -216,18 +273,28 @@ class Catalogue:
                     raise SourceChanged(f"Photo changed during face scan: {path}")
                 if self.already_scanned(path, fingerprint):
                     return False
+                if self._data_version != self.db.execute("PRAGMA data_version").fetchone()[0]:
+                    self.reload()
                 old = self.db.execute("SELECT id FROM photos WHERE path=?", (resolved,)).fetchone()
-                if old and self.db.execute(
-                    "SELECT 1 FROM faces WHERE photo_id=? AND confirmed_name IS NOT NULL", old
-                ).fetchone():
+                if old and self.stale_named(path, fingerprint):
+                    observations = [[face["box"], face.get("landmarks"), face["score"]] for face in faces]
+                    self.db.execute("""INSERT INTO current_geometry VALUES(?,?,?,?)
+                        ON CONFLICT(photo_id) DO UPDATE SET source_fingerprint=excluded.source_fingerprint,
+                            version=excluded.version, observations=excluded.observations""",
+                        (old[0], fingerprint, VERSION, json.dumps(observations, allow_nan=False)))
+                    if not source_matches(path, fingerprint):
+                        raise SourceChanged(f"Photo changed during face scan: {path}")
                     return False
                 if old:
                     pid = old[0]
+                    affected = [gid for (gid,) in self.db.execute(
+                        "SELECT DISTINCT group_id FROM faces WHERE photo_id=?", (pid,)
+                    ) if gid in self._indices]
+                    self.db.execute("DELETE FROM current_geometry WHERE photo_id=?", (pid,))
                     self.db.execute("DELETE FROM faces WHERE photo_id=?", (pid,))
-                    self.reload()
+                    for gid in affected:
+                        self._recount_group(gid)
                 else:
-                    if self._data_version != self.db.execute("PRAGMA data_version").fetchone()[0]:
-                        self.reload()
                     pid = self.db.execute(
                         "INSERT INTO photos(path,mtime,size,version) VALUES(?,?,?,?)",
                         (resolved, 0, 0, ""),
@@ -243,7 +310,8 @@ class Catalogue:
                         self._append_group(gid, vector)
                     else:
                         gid = self.ids[index]
-                        self._matrix[index] = unit(self._matrix[index] * self.counts[index] + vector)
+                        self._sums[index] += vector
+                        self._matrix[index] = unit(self._sums[index])
                         self.counts[index] += 1
                     used.add(gid)
                     last_id += 1
@@ -302,10 +370,12 @@ class Catalogue:
         return gid
 
     def merge(self,source,target):
-        if source==target: raise ValueError("Choose different groups")
+        if source == target:
+            raise ValueError("Choose different groups")
         with self.db:
-            if not self.db.execute("SELECT 1 FROM groups WHERE id=?",(target,)).fetchone():
-                raise ValueError("Target group not found")
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("SELECT COUNT(*) FROM groups WHERE id IN (?,?)", (source, target)).fetchone()[0] != 2:
+                raise ValueError("Source or target group not found")
             if self.db.execute("SELECT 1 FROM faces a JOIN faces b ON a.photo_id=b.photo_id WHERE a.group_id=? AND b.group_id=?",(source,target)).fetchone():
                 raise ValueError("Groups contain separate faces from the same photo")
             self.db.execute("UPDATE faces SET group_id=? WHERE group_id=?",(target,source))
@@ -329,28 +399,44 @@ def scan(folder,db,limit=None,guard=None,progress_every=10,paths=None,total=None
     catalogue=Catalogue(db); analyzer=None; extractor=RawThumbnailExtractor(enrich_exif=False)
     try:
         if paths is None:
-            paths=sorted(p for p in Path(folder).rglob("*") if p.is_file() and p.suffix.lower() in DEFAULT_EXTENSIONS
+            paths=sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in DEFAULT_EXTENSIONS and not p.is_symlink() and p.is_file()
                          and "cull_runs" not in p.relative_to(folder).parts)
             if limit is not None: paths=paths[:limit]
             total=len(paths)
-        skipped=failed=done=0
+        skipped=failed=done=stale=0
         print(f"Face catalogue: {total} candidate photographs",flush=True)
         for i,p in enumerate(paths,1):
             if guard and (i==1 or i%25==0): guard()
             try:
                 fingerprint = source_fingerprint(p)
+                named_history = catalogue.stale_named(p, fingerprint)
+                if named_history:
+                    stale += 1
                 if catalogue.already_scanned(p, fingerprint):
                     skipped += 1
                 else:
-                    if analyzer is None: analyzer=FaceAnalyzer()
-                    im=extractor.extract(p)
-                    if im is None: raise ValueError("Unreadable image")
-                    if catalogue.add_photo(p,analyzer.analyze(im),fingerprint=fingerprint): done+=1
-                    else: skipped+=1
+                    if analyzer is None:
+                        try:
+                            analyzer = FaceAnalyzer()
+                        except (OSError, RuntimeError, cv2.error) as exc:
+                            logging.getLogger(__name__).warning("People scan paused: %s", exc)
+                            return 1
+                    with span("people_photo", p, enabled.get()):
+                        with phase("people_decode"):
+                            im = extractor.extract(p)
+                        if im is None:
+                            raise ValueError("Unreadable image")
+                        faces = analyzer.analyze(im)
+                        with phase("people_commit"):
+                            written = catalogue.add_photo(p, faces, fingerprint=fingerprint)
+                    if written:
+                        done += 1
+                    elif not named_history:
+                        skipped += 1
             except Exception as e:
                 failed+=1; logging.getLogger(__name__).warning("Face analysis failed: %s: %s",p.name,e)
-            if i%progress_every==0 or i==total: print(f"{i}/{total} processed={done} cached={skipped} failed={failed}",flush=True)
-        print(json.dumps({"processed":done,"cached":skipped,"failed":failed,**catalogue.summary()}),flush=True)
+            if i%progress_every==0 or i==total: print(f"{i}/{total} processed={done} cached={skipped} failed={failed} historical_names={stale}",flush=True)
+        print(json.dumps({"processed":done,"cached":skipped,"failed":failed,"historical_named_photos":stale,**catalogue.summary()}),flush=True)
         return int(failed>0)
     finally:
         catalogue.db.close()
@@ -361,9 +447,21 @@ def main():
     sub=parser.add_subparsers(dest="action",required=True)
     p=sub.add_parser("scan");p.add_argument("folder",type=Path);p.add_argument("--limit",type=int)
     sub.add_parser("stats");sub.add_parser("review")
+    p=sub.add_parser("export");p.add_argument("destination",type=Path);p.add_argument("--folder",type=Path)
+    p=sub.add_parser("publish");p.add_argument("folder",type=Path);p.add_argument("--style",choices=("xmp","on1"),default="xmp")
+    p.add_argument("--confirm",action="store_true",help="Explicitly authorize reserved People keyword synchronization")
     args=parser.parse_args()
     if args.action=="scan": return scan(args.folder,args.db,args.limit)
     if args.action=="stats": print(json.dumps(Catalogue(args.db).summary(),indent=2));return 0
+    if args.action in ("export","publish"):
+        from people_archive import PeopleArchive
+        if args.action=="publish" and not args.confirm:
+            parser.error("Publishing requires --confirm")
+        cat=PeopleArchive(args.db)
+        try:
+            result=cat.export_csv(args.destination,args.folder) if args.action=="export" else cat.publish(args.folder,args.style)
+            print(json.dumps(result,indent=2));return int(bool(result.get("failed")))
+        finally:cat.db.close()
     from people_ui import run
     run(args.db);return 0
 if __name__=="__main__":

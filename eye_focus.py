@@ -1,15 +1,19 @@
 """Experimental native eye evidence. Geometry only; never reads identities or embeddings."""
 import hashlib, json, math, sqlite3, threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 try:
     from .focus_peaking import measure
+    from .data_validation import strict_json
+    from .database_output import open_reader
     from .provenance import source_fingerprint
 except ImportError:
     from focus_peaking import measure
+    from data_validation import strict_json
+    from database_output import open_reader
     from provenance import source_fingerprint
 
-VERSION="eye-native-v3"
+VERSION="eye-native-v4"
 MAX_PATCHES=3
 MIN_EYE_DISTANCE=24
 FOCUS_LEVELS=("sharp","acceptable","soft","unusable","uncertain")
@@ -41,40 +45,90 @@ def catalogue_rows(db, path, fingerprint, *, limit=-1):
             from .people import VERSION as FACE_VERSION
         except ImportError:
             from people import VERSION as FACE_VERSION
+        original = str(Path(path).resolve())
+        separate = db.execute("""SELECT CASE WHEN length(g.observations)<=1048576 THEN g.observations END
+            FROM photos p JOIN current_geometry g ON p.id=g.photo_id WHERE p.path=?
+            AND g.source_fingerprint=? AND g.version=?""", (original, fingerprint, FACE_VERSION)).fetchone()
+        if separate is not None:
+            geometry = strict_json(separate[0])
+            if not isinstance(geometry, list) or len(geometry) > 5000 or any(
+                not isinstance(item, list) or len(item) != 3 for item in geometry
+            ):
+                return None
+            return sorted(geometry, key=lambda row: (-row[2], row[0], row[1] or []))[:limit if limit >= 0 else None]
         rows = db.execute("""SELECT f.box,f.landmarks,f.score FROM photos p
             LEFT JOIN faces f ON p.id=f.photo_id
             WHERE p.path=? AND p.source_fingerprint=? AND p.version=?
             ORDER BY f.score DESC,f.box,f.landmarks LIMIT ?""",
-            (str(Path(path).resolve()), fingerprint, FACE_VERSION, limit)).fetchall()
+            (original, fingerprint, FACE_VERSION, limit)).fetchall()
         if not rows:
             return None
-        return [(json.loads(box), json.loads(landmarks) if landmarks is not None else None, score)
+        return [(strict_json(box, 4096), strict_json(landmarks, 4096) if landmarks is not None else None, score)
                 for box, landmarks, score in rows if box is not None]
-    except (OSError, ValueError, TypeError, sqlite3.Error):
+    except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error):
         return None
 
 
 def read_geometry(db_path, path, fingerprint=None):
     """None means unavailable geometry. An empty list means no detected faces."""
-    if db_path is None or not Path(db_path).is_file():
+    if db_path is None:
         return None
     try:
         fingerprint = fingerprint or source_fingerprint(path)
-        with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            rows = catalogue_rows(db, path, fingerprint)
-        if rows is None or any(landmarks is None for _, landmarks, _ in rows):
+        with closing(open_reader(db_path, "people")) as db:
+            return _read_geometry(db, path, fingerprint)
+    except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error):
+        return None
+
+
+def _read_geometry(db, path, fingerprint):
+    try:
+        rows = catalogue_rows(db, path, fingerprint, limit=65)
+        if rows is None or len(rows) > 64 or any(landmarks is None for _, landmarks, _ in rows):
             return None
         geometry = [box + landmarks + [score] for box, landmarks, score in rows]
         return geometry if all(len(row) == 15 and all(math.isfinite(x) for x in row) for row in geometry) else None
-    except (OSError, ValueError, TypeError, sqlite3.Error):
+    except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error):
         return None
+
 
 class EyeGeometry:
     def __init__(self,db_path=None):
         self.db_path=db_path
         self.local=threading.local()
+    @contextmanager
+    def read_session(self):
+        reader = None
+        self.local.reader_active = True
+        try:
+            if self.db_path is not None:
+                identity = source_fingerprint(self.db_path).split(":")[:2]
+                reader = open_reader(self.db_path, "people")
+                self.local.reader = reader
+                self.local.database_identity = identity
+        except (OSError, ValueError, sqlite3.Error):
+            self.local.reader = None
+        try:
+            yield
+        finally:
+            self.local.reader_active = False
+            self.local.reader = None
+            if reader is not None:
+                reader.close()
+
     def read(self, path, fingerprint):
-        return read_geometry(self.db_path, path, fingerprint)
+        reader = getattr(self.local, "reader", None)
+        if reader is None:
+            if getattr(self.local, "reader_active", False):
+                return None
+            return read_geometry(self.db_path, path, fingerprint)
+        try:
+            identity = source_fingerprint(self.db_path).split(":")[:2]
+            if identity == self.local.database_identity:
+                return _read_geometry(reader, path, fingerprint)
+        except OSError:
+            pass
+        return None
 
     def needs_refresh(self, provenance, path, fingerprint):
         if not provenance or provenance.get("status") == "unavailable":
@@ -90,8 +144,14 @@ class EyeGeometry:
                 from .people import FaceGeometryDetector
             except ImportError:
                 from people import FaceGeometryDetector
-            self.local.detector=FaceGeometryDetector()
-        return [r.tolist() for r in self.local.detector.detect_boxes(image)],"geometry-only"
+            try:
+                self.local.detector = FaceGeometryDetector()
+            except (OSError, RuntimeError):
+                self.local.detector = None
+                raise
+        if self.local.detector is None:
+            return None, None
+        return [row.tolist() for row in self.local.detector.detect_boxes(image)], "geometry-only"
 
 def _bounds(cx,cy,w,h,iw,ih):
     w=min(iw,int(w));h=min(ih,int(h))
@@ -148,8 +208,11 @@ def eye_patches(image,rows,subject_box):
 
 def eye_views(analyzer,image,subject_box,subject,geometry):
     patches=eye_patches(image,geometry,subject_box)
+    if not patches:
+        return None
     crop=analyzer.subject_crop(image,subject_box)
-    if crop is None or not patches:return None
+    if crop is None:
+        return None
     views=[analyzer._encode(crop,1536)]+[analyzer._encode(im,0) for im,_ in patches]
     evidence=[m for _,m in patches]
     mapping=", ".join(f"patch {j+1} (image {j+2}): face {m['face']}, {m['kind']}" for j,m in enumerate(evidence))

@@ -1,11 +1,15 @@
 """Non-destructive trial RAW development. Never writes a developed image."""
 from pathlib import Path
 import numpy as np
-from PIL import Image,ImageOps
+from PIL import Image
 try:
-    from .extractor import RAW_EXTENSIONS
+    from .extractor import RAW_EXTENSIONS, check_raw_dimensions
+    from .vision import BackendUnavailable
+    from .telemetry import phase
 except ImportError:
-    from extractor import RAW_EXTENSIONS
+    from extractor import RAW_EXTENSIONS, check_raw_dimensions
+    from vision import BackendUnavailable
+    from telemetry import phase
 
 RECOVERY_KEYWORD="Recoverable Underexposure"
 
@@ -20,6 +24,7 @@ def render(path,ev=2):
     import rawpy
     # LibRaw applies exposure adjustment in the linear domain before output gamma.
     with rawpy.imread(str(path)) as raw:
+        check_raw_dimensions(raw)
         rgb=raw.postprocess(use_camera_wb=True,half_size=True,no_auto_bright=True,
             exp_shift=2.0**ev,exp_preserve_highlights=.5,output_bps=8)
     return Image.fromarray(rgb)
@@ -44,17 +49,25 @@ def useful_lift(before,after):
             and after["blown"]<=max(.12,before["blown"]+.04)
             and after["crushed"]<=before["crushed"]+.02)
 
-def evaluate(path,image,metrics,analyzer):
-    if not should_try(path,metrics,image): return
+def evaluate(path, image, metrics, analyzer, *, geometry=None):
+    if not should_try(path, metrics, image):
+        return
+    if geometry != "libraw_half":
+        metrics.raw_recovery = {
+            "status": "inconclusive", "reason": "Embedded preview and LibRaw development have no verified registration",
+        }
+        return
     try:
-        # Keep the original framing and verify that the development has the same orientation.
+        # Both views use the same LibRaw geometry and half-size development path.
         before=subject_stats(image,metrics.subject_box)
         for ev in (2,3):
-            recovered=render(path,ev)
-            if abs(recovered.width/recovered.height-image.width/image.height)>.02:
+            with phase("raw_recovery_render", ev=ev):
+                recovered=render(path,ev)
+            if recovered.size != image.size:
+                metrics.raw_recovery = {"status": "inconclusive", "reason": "LibRaw render dimensions differ"}
                 return
             after=subject_stats(recovered,metrics.subject_box)
-            metrics.raw_recovery={"trial_ev":ev,"original":before,"developed":after,"recoverable":False}
+            metrics.raw_recovery={"status":"evaluated","trial_ev":ev,"original":before,"developed":after,"recoverable":False}
             if useful_lift(before,after):
                 break
         else:
@@ -64,6 +77,7 @@ def evaluate(path,image,metrics,analyzer):
             recoverable=verdict.get("recoverable") is True)
         if metrics.raw_recovery["recoverable"]:
             metrics.technical_issues.append(RECOVERY_KEYWORD)
+    except BackendUnavailable:
+        raise
     except Exception as e:
-        # Optional evidence should not fail the original analysis.
-        metrics.raw_recovery={"recoverable":False,"error":str(e)[:160]}
+        metrics.raw_recovery = {"status": "failed", "error": str(e)[:160]}

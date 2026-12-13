@@ -2,7 +2,7 @@ from provenance import source_fingerprint
 from pathlib import Path
 from PIL import Image,ImageFilter
 import numpy as np
-from focus_audit import audit_image,enrich_store,FLAGS
+from focus_audit import VERSION, audit_image,enrich_store,FLAGS
 from models import ImageMetrics,CullResult
 from archive_store import ArchiveStore
 from raw_recovery import subject_stats
@@ -25,7 +25,7 @@ def test_backfill_is_idempotent_and_preserves_verdict(tmp_path):
     assert enrich_store(db,None)==1
     assert enrich_store(db,None)==0
     r=list(db.export_results(grouping=False))[0]
-    assert r.decision=="Keep" and r.metrics.focus_audit["version"]==2
+    assert r.decision=="Keep" and r.metrics.focus_audit["version"]==VERSION
     db.close()
 
 def test_raw_channel_clipping_diagnostic():

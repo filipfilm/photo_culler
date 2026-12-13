@@ -23,13 +23,14 @@ import threading
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 
-from batch import BatchCuller
+from batch import BatchCuller, CONSECUTIVE_FAILURE_LIMIT
 from config import Config
 from decision import FAILED
 from grouping import annotate_results
 from vision import ModelCannotSee, VisionUnavailable, detect_vision_model
+from provenance import source_matches
 
 from on1_plugin.resolve import resolve_paths
 from on1_plugin.review import Entry, ReviewWindow
@@ -65,6 +66,7 @@ class PluginRun:
         self.root = tk.Tk()
         self.window = ReviewWindow(self.root, entries, self._load_thumbnail)
         self.extractor = None
+        self.cancelled = self.window.cancelled
 
     # ------------------------------------------------------------------ analysis
 
@@ -103,36 +105,49 @@ class PluginRun:
             return
 
         self.extractor = culler.extractor
+        culler.cancelled = self.cancelled
 
         results = []
+        consecutive_backend_failures = 0
+        message = ""
         for index, entry in enumerate(self.entries):
+            if self.cancelled.is_set():
+                return
+            fingerprint = entry.resolved.fingerprint
+            if fingerprint and not source_matches(entry.photo, fingerprint):
+                self._on_main(self.window.on_result, index, None, "Selected file changed before analysis")
+                results.append(None)
+                continue
             result = culler.process_image(entry.photo)
+            if self.cancelled.is_set():
+                return
+            if fingerprint and result.source_fingerprint != fingerprint:
+                self._on_main(self.window.on_result, index, None, "Selected file was replaced during analysis")
+                results.append(None)
+                continue
             results.append(result)
             error = "; ".join(result.issues) if result.decision == FAILED else ""
             self._on_main(self.window.on_result, index, deepcopy(result), error)
+            consecutive_backend_failures = consecutive_backend_failures + 1 if result.failure_kind == "backend" else 0
+            if (result.failure_kind in ("model", "tags_model")
+                    or consecutive_backend_failures >= CONSECUTIVE_FAILURE_LIMIT):
+                message = f"Model service stopped after {len(results)} of {len(self.entries)} photos"
+                break
 
-        if self.config.grouping_enabled and len(results) > 1:
-            # Grouping needs every frame before it can say which one is the best of a
-            # burst, so it runs once at the end and the rows are redrawn afterwards.
-            annotate_results(results, burst_gap_seconds=self.config.burst_gap_seconds)
-
-        message = ""
-        if fast:
-            ready = sum(1 for result in results if result.decision != FAILED)
-            message = f"Analysed {ready} photographs in fast mode - no model, no deletions"
+        if self.cancelled.is_set():
+            return
+        successful = [item for item in results if item is not None and item.decision != FAILED]
+        if self.config.grouping_enabled and len(successful) > 1:
+            annotate_results(successful, burst_gap_seconds=self.config.burst_gap_seconds,
+                             cancelled=self.cancelled.is_set)
+        if fast and not message:
+            message = f"Analysed {len(successful)} photographs in fast mode"
+        if getattr(culler, "metadata_paused", False) and not message:
+            message = f"Analysed {len(successful)} photographs. Model service paused metadata."
         self._on_main(self.window.on_analysis_finished, message, results)
 
     def _on_main(self, callback, *args):
-        """Hop back to the thread that owns the window; Tk tolerates nothing else.
-
-        Closing the window part-way through a run is a normal thing to do, and it leaves
-        this worker holding a destroyed root. Tk says so by raising, which is the one
-        case here that is not worth reporting.
-        """
-        try:
-            self.root.after(0, callback, *args)
-        except tk.TclError:
-            pass
+        self.window.post(callback, *args)
 
     def _load_thumbnail(self, photo: Path):
         if self.extractor is None:
@@ -181,7 +196,37 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
     config = Config.load()
-    resolved = resolve_paths(paths, config.extensions)
+    skipped = []
+    dialog = None
+
+    def choose(received, candidates):
+        nonlocal dialog
+        if dialog is None:
+            dialog = tk.Tk()
+            dialog.withdraw()
+        if len(candidates) > 20:
+            messagebox.showwarning("PhotoCuller",
+                f"Too many candidates for {received.name}. Select the intended photo directly.", parent=dialog)
+            return None
+        names = "\n".join(f"{i}. {item.name}" for i, item in enumerate(candidates, 1))
+        choice = simpledialog.askinteger(
+            "Choose analysis and metadata target",
+            f"Selected file: {received.name}\nChoose the exact photograph to analyse and update.\n\n{names}",
+            minvalue=1, maxvalue=len(candidates), parent=dialog,
+        )
+        return candidates[choice - 1] if choice is not None else None
+
+    try:
+        resolved = resolve_paths(paths, config.extensions, choose=choose,
+                                 on_skip=lambda path, reason: skipped.append(f"{path.name}: {reason}"))
+        if skipped:
+            if dialog is None:
+                dialog = tk.Tk()
+                dialog.withdraw()
+            messagebox.showwarning("Skipped selections", "\n".join(skipped[:12]), parent=dialog)
+    finally:
+        if dialog is not None:
+            dialog.destroy()
 
     if not resolved:
         fatal(

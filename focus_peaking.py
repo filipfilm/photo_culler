@@ -1,8 +1,19 @@
 """Experimental, advisory spatial edge-acuity measurements. No image writes."""
+import hashlib
 import json
+import logging
+import sqlite3
 import cv2
 import numpy as np
 from PIL import Image
+try:
+    from .provenance import source_matches
+    from .telemetry import phase
+except ImportError:
+    from provenance import source_matches
+    from telemetry import phase
+
+MEASUREMENT_VERSION = 2
 
 def _rect(box,w,h):
     if not isinstance(box,(list,tuple)) or len(box)!=4: return None
@@ -20,46 +31,49 @@ def measure(image,subject_box,detail_boxes=(),detail_limit=3):
     if subject is None or min(w,h)<32: return {}
     # Pre-smoothing reduces one-pixel noise; comparing gradients across scales
     # helps distinguish narrow edges from broad tonal transitions.
-    def gradient(sigma):
-        v=cv2.GaussianBlur(g,(0,0),sigma)
-        return cv2.magnitude(cv2.Sobel(v,cv2.CV_32F,1,0,ksize=3,scale=.125),
-                             cv2.Sobel(v,cv2.CV_32F,0,1,ksize=3,scale=.125))
-    fine=gradient(.7); broad=gradient(1.8)
+    def gradient(smoothed):
+        return cv2.magnitude(cv2.Sobel(smoothed, cv2.CV_32F, 1, 0, ksize=3, scale=.125),
+                             cv2.Sobel(smoothed, cv2.CV_32F, 0, 1, ksize=3, scale=.125))
+    smooth = cv2.GaussianBlur(g, (0, 0), .7)
+    fine = gradient(smooth)
+    broad = gradient(cv2.GaussianBlur(g, (0, 0), 1.8))
     valid=(g>.035)&(g<.965)
     # Exclude flat and near-clipped areas; relative acuity is meaningful only
     # where a visible, spatially supported edge exists.
     support=(broad>=.015)&valid
     acuity=np.divide(fine,broad+1e-6)
     ridge=broad>=.9*cv2.dilate(broad,np.ones((7,7),np.uint8))
-    def summary(mask):
-        n=int(np.count_nonzero(mask))
-        use=mask&support
-        count=int(np.count_nonzero(use))
+
+    def summary(region, include, n):
+        use = support[region] if include is None else support[region] & include
+        count = int(np.count_nonzero(use))
         if n<256: return {"status":"too small"}
         result={"supported_edge_pct":round(100*count/n,2)}
         if count<max(100,n*.003):
             result["status"]="insufficient texture or visibility"
             return result
-        peaks=use&ridge
+        peaks=use&ridge[region]
         result.update(status="measured",
-                      edge_acuity_energy=round(float(np.sqrt(np.sum(fine[use]**2)/max(1e-9,np.sum(broad[use]**2)))),2))
+                      edge_acuity_energy=round(float(np.sqrt(np.sum(fine[region][use]**2)/max(1e-9,np.sum(broad[region][use]**2)))),2))
         if np.count_nonzero(peaks)>=32:
-            result["edge_acuity_ridge_median"]=round(float(np.median(acuity[peaks])),2)
+            result["edge_acuity_ridge_median"]=round(float(np.median(acuity[region][peaks])),2)
         return result
-    def mask_for(rect):
-        mask=np.zeros((h,w),bool)
-        x0,y0,x1,y1=rect;mask[y0:y1,x0:x1]=True
-        return mask
-    mask=mask_for(subject)
-    result={"scale_long_edge":max(w,h),"subject":summary(mask),"outside_subject":summary(~mask)}
-    result["details"]=[]
-    for i,box in enumerate(list(detail_boxes)[:detail_limit]):
-        rect=_rect(box,w,h)
+
+    def inside(rect):
+        x0, y0, x1, y1 = rect
+        return summary(np.s_[y0:y1, x0:x1], None, (y1-y0)*(x1-x0))
+
+    x0, y0, x1, y1 = subject
+    outside = np.ones((h, w), bool)
+    outside[y0:y1, x0:x1] = False
+    result = {"scale_long_edge": max(w, h), "subject": inside(subject),
+              "outside_subject": summary(np.s_[:, :], outside, h*w - (y1-y0)*(x1-x0)), "details": []}
+    for i, box in enumerate(list(detail_boxes)[:detail_limit]):
+        rect = _rect(box, w, h)
         if rect is not None:
-            result["details"].append({"region":i+1,**summary(mask_for(rect))})
+            result["details"].append({"region": i+1, **inside(rect)})
     # Noise diagnostic, not noise classification: robust residual in low-gradient
     # areas. Can include real fine texture/film grain.
-    smooth=cv2.GaussianBlur(g,(0,0),.7)
     flat=(broad<.004)&valid
     if np.count_nonzero(flat)>100:
         result["flat_area_residual_255"]=round(float(np.median(np.abs(g[flat]-smooth[flat])))*255,2)
@@ -105,7 +119,7 @@ def capture_compatible(a,b):
         if abs(x-y)/max(x,y)>tol:return False
     return True
 
-def choose_burst_focus(candidates,baseline,extract=None):
+def choose_burst_focus(candidates, baseline, extract=None, *, cache=None):
     """Return a better-supported focus choice, or the existing winner.
 
     Caller has already restricted candidates to near-identical frames with equal
@@ -117,28 +131,62 @@ def choose_burst_focus(candidates,baseline,extract=None):
     if box is None:return baseline
     if not all(capture_compatible(baseline.metrics.capture_settings,r.metrics.capture_settings)
                for r in candidates):return baseline
+    require_fingerprint = extract is None or cache is not None
     if extract is None:
         try: from .extractor import RawThumbnailExtractor
         except ImportError: from extractor import RawThumbnailExtractor
         extract=RawThumbnailExtractor(enrich_exif=False).extract
-    measurements=[]
-    dimensions=None
-    for r in candidates:
+    measurements = []
+    fresh = []
+    dimensions = None
+    membership = hashlib.sha256(json.dumps([
+        MEASUREMENT_VERSION, box,
+        [(str(r.filepath.absolute()), r.source_fingerprint) for r in candidates],
+    ], separators=(",", ":")).encode()).hexdigest()
+
+    def current(row):
+        return not require_fingerprint and row.source_fingerprint is None or source_matches(
+            row.filepath, row.source_fingerprint
+        )
+
+    for row in candidates:
         try:
-            im=extract(r.filepath)
-            if im is None:return baseline
-            if dimensions is None:dimensions=im.size
-            if im.size!=dimensions:return baseline
-            stats=measure(im,box)
-            del im
-            subject=stats.get("subject",{})
-            if (subject.get("status")!="measured" or
-                subject.get("supported_edge_pct",0)<MIN_EDGE_COVERAGE or
-                "edge_acuity_ridge_median" not in subject):
+            if not current(row):
                 return baseline
-            measurements.append((r,stats))
-        except Exception:
+            try:
+                saved = cache.load_burst_measurement(row.filepath, membership) if cache else None
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logging.getLogger(__name__).warning("Could not read burst measurement cache: %s", exc)
+                saved = None
+            if saved is not None:
+                size, stats = saved
+            else:
+                with phase("burst_measure"):
+                    image = extract(row.filepath)
+                    if image is None:
+                        return baseline
+                    size, stats = image.size, measure(image, box)
+                    del image
+                fresh.append((row.filepath, membership, (size, stats)))
+            if dimensions is None:
+                dimensions = size
+            if size != dimensions:
+                return baseline
+            subject = stats.get("subject", {})
+            if (subject.get("status") != "measured"
+                    or subject.get("supported_edge_pct", 0) < MIN_EDGE_COVERAGE
+                    or "edge_acuity_ridge_median" not in subject):
+                return baseline
+            measurements.append((row, stats))
+        except (OSError, ValueError, TypeError):
             return baseline
+    if not all(current(row) for row in candidates):
+        return baseline
+    if cache and fresh:
+        try:
+            cache.save_burst_measurements(fresh)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logging.getLogger(__name__).warning("Could not cache burst measurements: %s", exc)
     # Compare only when support and flat-area residual are broadly comparable.
     cover=[s["subject"]["supported_edge_pct"] for _,s in measurements]
     if min(cover)<.60*max(cover):return baseline

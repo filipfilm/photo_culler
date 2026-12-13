@@ -22,10 +22,10 @@ def photos(resolved):
 # ---------------------------------------------------------------- resolving
 
 
-def test_a_rendered_copy_resolves_to_the_original(tmp_path):
-    """ON1's Send To hands over a TIFF; the NEF beside it is what we are culling."""
+def test_a_rendered_copy_can_be_explicitly_mapped_to_the_original(tmp_path):
+    """A user can select the NEF as the target after inspecting the candidates."""
     touch(tmp_path, "DSC_0001.NEF", "DSC_0001.tif")
-    resolved = resolve_paths([str(tmp_path / "DSC_0001.tif")])
+    resolved = resolve_paths([str(tmp_path / "DSC_0001.tif")], choose=lambda _, options: options[1])
     assert photos(resolved) == ["DSC_0001.NEF"]
     assert resolved[0].was_redirected
 
@@ -33,25 +33,28 @@ def test_a_rendered_copy_resolves_to_the_original(tmp_path):
 def test_the_original_keeps_its_real_capitalisation(tmp_path):
     """The filesystem answers to DSC_0001.nef; only the true name matches elsewhere."""
     touch(tmp_path, "DSC_0001.NEF", "DSC_0001.tif")
-    resolved = resolve_paths([str(tmp_path / "DSC_0001.tif")])
+    resolved = resolve_paths([str(tmp_path / "DSC_0001.tif")], choose=lambda _, options: options[1])
     assert resolved[0].photo.name == "DSC_0001.NEF"
 
 
 def test_a_photo_and_its_render_collapse_into_one_entry(tmp_path):
     touch(tmp_path, "DSC_0001.NEF", "DSC_0001.tif")
-    resolved = resolve_paths([str(tmp_path / "DSC_0001.NEF"), str(tmp_path / "DSC_0001.tif")])
+    resolved = resolve_paths([str(tmp_path / "DSC_0001.NEF"), str(tmp_path / "DSC_0001.tif")],
+                             choose=lambda _, options: options[1])
     assert photos(resolved) == ["DSC_0001.NEF"]
     assert not resolved[0].was_redirected
 
 
 @pytest.mark.parametrize("render", ["DSC_0001-2.tif", "DSC_0001 copy.psd", "DSC_0001-Edit.tif"])
-def test_derived_names_trace_back(tmp_path, render):
+def test_derived_names_are_candidates_without_silent_substitution(tmp_path, render):
     touch(tmp_path, "DSC_0001.NEF", render)
-    assert photos(resolve_paths([str(tmp_path / render)])) == ["DSC_0001.NEF"]
+    assert photos(resolve_paths([str(tmp_path / render)])) == [render]
+    chosen = resolve_paths([str(tmp_path / render)], choose=lambda _, options: options[1])
+    assert photos(chosen) == ["DSC_0001.NEF"]
 
 
 def test_a_lone_jpeg_is_its_own_original(tmp_path):
-    """Half the world shoots straight to JPEG; only a RAW sibling makes one a render."""
+    """A standalone JPEG is analyzed at the selected path."""
     touch(tmp_path, "holiday.jpg")
     resolved = resolve_paths([str(tmp_path / "holiday.jpg")])
     assert photos(resolved) == ["holiday.jpg"]

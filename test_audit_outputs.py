@@ -1,6 +1,7 @@
 """Regression tests for publication, metadata preservation and review edits."""
 import csv
 import json
+from threading import Event
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
@@ -96,7 +97,7 @@ def test_sidecars_preserve_previous_bytes_if_publication_fails(tmp_path, monkeyp
     def fail(*args):
         raise OSError("synthetic disk error")
 
-    monkeypatch.setattr(safe_output.os, "replace", fail)
+    monkeypatch.setattr(safe_output, "_exchange", fail)
     assert not writer(result(photo))
     assert sidecar.read_bytes() == old
     assert photo.read_bytes() == b"original"
@@ -160,7 +161,7 @@ def test_xmp_parse_failure_and_concurrent_edit_keep_existing_data(tmp_path, monk
     assert not write_xmp_sidecar(result(photo))
     assert sidecar.read_bytes() == b"<broken>"
 
-    sidecar.write_text(f'<r:RDF xmlns:r="{RDF}"><r:Description/></r:RDF>')
+    sidecar.write_text(f'<r:RDF xmlns:r="{RDF}"><r:Description r:about=""/></r:RDF>')
     original_fsync = safe_output.os.fsync
 
     def concurrent_edit(fd):
@@ -228,6 +229,7 @@ def test_on1_finalization_commits_widget_edits_before_grouped_refresh(tmp_path, 
     window.keywords_box = SimpleNamespace(get=lambda *_: "edited tags")
     window.description_box = SimpleNamespace(get=lambda *_: "edited caption")
     window.rating_var = SimpleNamespace(get=lambda: 4)
+    window.replace_description = SimpleNamespace(get=lambda: False)
     window.include = SimpleNamespace(get=lambda: False)
     window.choice_vars = {"description": SimpleNamespace(get=lambda: False)}
     window.status = SimpleNamespace(config=lambda **_: None)
@@ -245,6 +247,7 @@ def test_on1_finalization_commits_widget_edits_before_grouped_refresh(tmp_path, 
 
     owner = object.__new__(app.PluginRun)
     owner.entries = [entry, review.Entry(ResolvedPhoto(photo, photo))]
+    owner.cancelled = Event()
     owner.config = SimpleNamespace(grouping_enabled=True, burst_gap_seconds=3.0)
     owner._build_culler = lambda *_: SimpleNamespace(extractor=None, process_image=result)
     owner.window = SimpleNamespace(on_result=None, on_analysis_finished=None)

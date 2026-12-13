@@ -131,3 +131,111 @@ end-to-end throughput gain. A synthetic 100,000-result SQLite insertion/export
 test completed in 6.5s, peak RSS 100.1 MiB, excluding real image inference.
 Face catalogue thumbnails and index still grow with the number of faces.
 These scaling measurements do not establish end-to-end inference throughput.
+
+## Deterministic burst peaking (no model input)
+
+The optional peaking-prompt experiment on five real images produced identical
+focus categories, with occasional incorrect numerical reasoning. Production
+never adds peaking numbers to Qwen prompts. Instead, compare spatial edge
+acuity in a common subject region only among near-identical burst candidates
+with matching verdict, focus, exposure and framing categories, compatible
+capture settings and image dimensions. Abstain on weak or incomparable edge
+coverage. Require at least 10% higher edge-acuity energy than the next
+candidate and corroborating ridge acuity. These are conservative provisional
+thresholds, not an absolute focus score or proof of eye sharpness.
+No independent rejection, no changes to per-photo model results.
+Only eligible burst candidates are decoded during grouping; no extra inference,
+persistent previews or full-resolution float maps. Export numeric evidence in
+burst_peaking and the Best Focus In Burst keyword only on a decisive choice.
+A synthetic sharp/blurred pair tests winner selection. A replay of 132 v7
+results (23 bursts, 19 comparable measured frames, 7.13 seconds) and 340 older
+v6.1 results (60 bursts, 29 measured frames, 11.19 seconds) changed no winners.
+The samples overlap. Real-world ranking benefit is not yet demonstrated.
+
+## CPU-only focus audit and operational diagnostics
+
+Archive export backfills versioned, advisory subject and face-region edge
+measurements from existing subject boxes and current local face geometry.
+It reads no identity labels or embeddings. A substantial outside-subject
+edge advantage, unequal detail between comparable face regions, or a
+similarly sized detected face outside the subject crop can generate a
+review keyword. These are uncalibrated hints, not proof of optical defects
+or subject importance; they do not alter model prompts, ratings or verdicts.
+Cached audits are reused. The first 132 v7 results were enriched in 50.0 s
+(0.38 s/photo including decode and SQLite commits); 99 had in-subject face
+evidence. Three review hints were generated, with no change to 104 Keep,
+28 Review and 558 pending. Visual verification of the three hints is pending.
+RAW recovery now records per-channel clipping alongside luminance clipping;
+the existing recovery gate remains unchanged. Ollama request timing logs
+record stage, wall time, token counts, load, prompt and decode durations.
+The face scan initializes the ONNX models lazily and explicitly closes its
+SQLite connection.
+
+### Post-reboot inference telemetry (2026-12-13)
+The archive CLI now accepts `--telemetry`. macmon samples nominally at 100 ms,
+with compact timestamped JSONL, rotating at 16 MiB and retaining three backups
+per recording. CPU prep, analysis, request start and committed-photo events
+carry epoch-nanosecond timestamps and photo identifiers. MODEL_TIMING includes
+exact HTTP request start/end and Ollama-reported phase durations. The API does
+not expose exact individual vision encoding, prompt and decoding boundaries;
+duration-based subdivisions are estimates, not direct GPU instrumentation.
+Thermal and fan sensors may refresh more slowly than the polling interval.
+Telemetry changes no prompts or decisions. It is opt-in. Live sampler smoke test:
+23 samples, mean 100.49 ms spacing; sampler terminated cleanly. 93 pytest tests pass.
+The longer 1 GiB cache test was stopped with 339/690 completed (225 Keep,
+114 Review, 351 Pending); SQLite quick_check OK and WAL checkpoint complete.
+Normal Ollama is unchanged, and all inference runners were unloaded.
+
+### Experimental native eye focus (eye-native-v1)
+
+Opt in on a new archive checkpoint using `archive_run.py --eye-focus`. The
+default v7 path and its cache identity are unchanged. The experimental mode
+has a distinct identity and result-cache suffix. The existing face scan now
+stores normalized YuNet landmarks for new entries. Older catalogues do not
+contain the landmark coordinates; a geometry-only detector fallback reads
+the original preview without redoing recognition or changing face groups.
+Cached face geometry is reused only for matching file size, mtime and
+detector version. No names or embeddings are read for focus assessment.
+
+Eye regions are selected within the intended subject, with high-confidence
+landmarks and at least 24 source pixels of interocular separation. Up to
+three detail images replace the usual detail views. Large closeups can use
+separate eye crops; multiple faces get a crop each before extra crops are
+allocated. These are native embedded-preview pixels (not RAW sensor samples,
+aligned faces or upsampled detail); the model's own encoder may still resize
+them. Edge-acuity measurements are recorded but are not calibrated focus
+thresholds or numeric prompts. Unreliable detections fall back to the
+existing assessment. No change to exposure or RAW-recovery logic.
+
+`eye_focus_bench.py` replays the focus pass on the same frozen random
+40-photo audit, holding the saved subject box, exposure, RAW recovery and
+metadata fixed. It keeps existing Review decisions and does not create
+Delete decisions. Photos without eligible eye landmarks are explicitly
+recorded as unchanged. This tests focus-only changes, not full-pipeline
+reclassification. The same 40 photos informed the design, so this is a
+development set; independent holdout validation is required before changing
+defaults. Original and new focus-stage timings are not controlled for
+thermal state, as the earlier archive included throttled intervals.
+
+### Visibility-aware native eye focus (eye-native-v2)
+
+The experimental `--eye-focus` mode now has a v2 cache/checkpoint identity;
+the v1 benchmark and v7 archive remain separate and unchanged. V2 uses a
+structured context assessment plus a per-patch observation in the same model
+request. The observation records visible eye detail, alternative subject detail,
+or not assessable. Missing, duplicate, malformed and not-assessable observations
+do not count as evidence of blur. For a profile, small eye pair or implausible
+landmark geometry, a wider native face/head crop replaces the narrow eye crop.
+The nose position relative to the eye pair is a geometric heuristic, not a
+verified eye-visibility detector. A resolved eye can support a usable single
+portrait even if the other eye or reduced overview looks soft; severe conflicting
+context remains a review concern. For mixed group detail, context still matters.
+If there is no assessable patch, use the subject-context assessment from the
+same request. No optical EXIF estimates are supplied to this focus prompt.
+
+Regression coverage includes a real problematic profile geometry, absent and
+duplicate observations, mixed eye focus, group focus, preservation of exposure
+and prevention of eye-evidence rejection. 109 automated tests passed. The v2
+40-photo replay is separate from the v1 run; the frozen independent labels
+remain the comparison reference. This is a development-set evaluation, not an
+independent validation. Do not enable by default without examining trade-offs.

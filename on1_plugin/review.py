@@ -241,7 +241,11 @@ class ReviewWindow:
         if self.current is entry or (self.current is None and index == 0):
             self._show(entry)
 
-    def on_analysis_finished(self, message: str = ""):
+    def on_analysis_finished(self, message: str = "", grouped_results=None):
+        self._commit_current()
+        if grouped_results is not None:
+            for entry, result in zip(self.entries, grouped_results):
+                entry.result = result
         self.analysis_done = True
         ready = sum(1 for e in self.entries if e.ready)
         self.status.config(
@@ -461,8 +465,10 @@ class ReviewWindow:
                 try:
                     if write_sidecar(result, style, options=options):
                         written += 1
-                    elif style == "on1":
+                    elif style == "on1" and not entry.photo.with_suffix(".on1").exists():
                         missing_on1.append(entry.photo.name)
+                    else:
+                        failed.append(f"{entry.photo.name} ({style}) could not be updated")
                 except Exception as e:
                     failed.append(f"{entry.photo.name}: {e}")
 

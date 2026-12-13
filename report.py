@@ -21,14 +21,17 @@ import csv
 import hashlib
 import sys
 from itertools import islice
+from urllib.parse import quote
 
 import click
 from tqdm import tqdm
 
 try:
     from .extractor import RawThumbnailExtractor
+    from .safe_output import atomic_output, output_state, reject_alias
 except ImportError:
     from extractor import RawThumbnailExtractor
+    from safe_output import atomic_output, output_state, reject_alias
 
 THUMB_EDGE = 360
 THUMB_QUALITY = 82
@@ -89,15 +92,17 @@ def build_thumbs(rows, thumbs_dir: Path, workers: int = 8):
             return
         image = image.convert("RGB")
         image.thumbnail((THUMB_EDGE, THUMB_EDGE))
-        image.save(destination, quality=THUMB_QUALITY)
+        reject_alias(destination, source)
+        with atomic_output(destination, ".jpg", expected=None, binary=True) as handle:
+            image.save(handle, format="JPEG", quality=THUMB_QUALITY)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         list(tqdm(pool.map(one, rows), total=len(rows), desc="Thumbnails", unit="img"))
 
 
 def card(row, thumbs_dir_name: str, big: bool = False) -> str:
-    decision = row["decision"].lower()
-    thumb = f"{thumbs_dir_name}/{thumb_name(row['filepath'])}"
+    decision = escape(row["decision"].lower())
+    thumb = f"{quote(thumbs_dir_name, safe='')}/{thumb_name(row['filepath'])}"
     issues = escape(row.get("issues", ""))
     subject = escape(row.get("subject", "") or row.get("description", "")[:80])
     tooltip = escape(row.get("description", ""))
@@ -105,13 +110,14 @@ def card(row, thumbs_dir_name: str, big: bool = False) -> str:
     burst = ""
     if row.get("burst_size", "1") not in ("", "1"):
         role = "best" if row.get("best_of_burst") == "yes" else "alt"
-        burst = f" · burst {role} of {row['burst_size']}"
+        burst = f" · burst {role} of {escape(row['burst_size'])}"
 
+    uri = escape(Path(row["filepath"]).absolute().as_uri())
     return (
-        f'<a class="card {decision}" href="file://{escape(row["filepath"])}" title="{tooltip}">'
-        + (f'<img src="{thumb}" loading="lazy" alt="">' if thumbs_dir_name else '')
+        f'<a class="card {decision}" href="{uri}" title="{tooltip}">'
+        + (f'<img src="{escape(thumb)}" loading="lazy" alt="">' if thumbs_dir_name else '')
         + f'<div class="body"><div class="name">{escape(row["filename"])}'
-        f' <span style="color:#8a919e">({row["confidence"]}{burst})</span></div>'
+        f' <span style="color:#8a919e">({escape(row["confidence"])}{burst})</span></div>'
         + (f'<div class="issues">{issues}</div>' if issues else "")
         + (f'<div class="subject">{subject}</div>' if subject else "")
         + "</div></a>"
@@ -123,11 +129,10 @@ def render(rows, thumbs_dir_name: str, csv_path: Path, limited=False) -> str:
     failed = [r for r in rows if r["decision"] == "Failed"]
     keeps = [r for r in rows if r["decision"] == "Keep"]
     review = [r for r in rows if r["decision"] == "Review"]
-    burst_alts = [
-        r for r in review
-        if "burst of" in r.get("issues", "") or "near-duplicate" in r.get("issues", "")
-    ]
-    flagged = [r for r in review if r not in burst_alts]
+    burst_alts, flagged = [], []
+    for row in review:
+        issues = row.get("issues", "")
+        (burst_alts if "burst of" in issues or "near-duplicate" in issues else flagged).append(row)
 
     sections = [f"""
 <h1>Culling report</h1>
@@ -179,11 +184,22 @@ def generate_report(csv_path: Path, workers: int = 2, thumbnails: bool = False, 
         raise click.ClickException(f"{csv_path} contains no results")
     limited=len(rows)>limit
     rows=rows[:limit]
+    for row in rows:
+        for field, value in row.items():
+            if value is None:
+                row[field] = ""
+            elif row.get("csv_text_encoding") == "apostrophe-v1" and isinstance(value, str):
+                row[field] = value.removeprefix("'")
     report_path=csv_path.with_suffix(".html")
     thumbs_dir=csv_path.parent/(csv_path.stem+"_thumbs")
+    expected = output_state(report_path, ".html")
+    reject_alias(report_path, csv_path)
+    for row in rows:
+        reject_alias(report_path, Path(row["filepath"]))
     if thumbnails:
         build_thumbs(rows,thumbs_dir,min(4,max(1,workers)))
-    report_path.write_text(render(rows,thumbs_dir.name if thumbnails else "",csv_path,limited),encoding="utf-8")
+    with atomic_output(report_path, ".html", expected=expected) as handle:
+        handle.write(render(rows,thumbs_dir.name if thumbnails else "",csv_path,limited))
     return report_path
 
 

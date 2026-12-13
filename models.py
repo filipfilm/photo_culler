@@ -46,9 +46,14 @@ class ImageMetrics:
     cv_normalized_sharpness: Optional[float] = None
     subject_box: Optional[List[int]] = None
     focus_reason: str = ""
+    eye_focus: List[Dict] = field(default_factory=list)
+    eye_geometry: Dict = field(default_factory=dict)
+    is_raw: bool = False
     capture_settings: Dict = field(default_factory=dict)
     optical_context: Dict = field(default_factory=dict)
     raw_recovery: Dict = field(default_factory=dict)
+    burst_peaking: Dict = field(default_factory=dict)
+    focus_audit: Dict = field(default_factory=dict)
     orientation: str = "unknown"
     raw_saturated_fraction: Optional[float] = None
     cv_sharpness: Optional[float] = None
@@ -104,6 +109,11 @@ class CullResult:
     # Captured during analysis, consumed by the burst grouping pass.
     capture_time: Optional[datetime] = None
     phash: Optional[str] = None
+    capture_time_source: str = "unknown"
+    visual_digest: Optional[str] = None
+    source_fingerprint: Optional[str] = None
+    failure_kind: str = ""
+    tags_pending: bool = False
 
     # Set by the burst grouping pass (grouping.py), not by per-image analysis.
     group_id: Optional[int] = None

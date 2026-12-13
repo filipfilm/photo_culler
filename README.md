@@ -71,10 +71,20 @@ python culler_universal.py ~/Photos/Shoot --dry-run --detail
 python culler_universal.py ~/Photos/Shoot --fast
 ```
 
-Results go to a timestamped CSV in `<folder>/cull_runs/`, plus an HTML contact sheet
-next to it — every reject with a large thumbnail and its reasons, the Review pile split
-into burst alternates versus genuinely flagged frames, and the Keeps as a grid for
-spot-checking. Rebuild one any time with `python report.py <folder>`.
+Results go to a timestamped CSV in `<folder>/cull_runs/`. An optional HTML contact
+sheet is available with `--report` or `python report.py <folder>`. CSVs use absolute
+photo paths and prefix formula-like text with an apostrophe to keep it inert in a
+spreadsheet. The report reader decodes that prefix for CSVs written by PhotoCuller.
+
+`--csv-file` requires a `.csv` destination. CSV and sidecar outputs reject symbolic
+links, multiply linked files, and paths that overlap input photos. XMP updates keep
+existing captions, other description languages, ratings, and unrelated metadata.
+An unreadable XMP sidecar is left untouched and counted as a failed write. A partial CLI
+run writes the available results and exits with a nonzero status.
+
+Ollama requests use a loopback address by default and bypass redirects and environment
+proxies. To send photo pixels to a configured remote Ollama server, pass
+`--allow-remote` to the CLI or archive runner. The ON1 plugin uses loopback only.
 
 ## The ON1 plugin
 
@@ -153,7 +163,8 @@ Failed because the backend died.
 | `--suggest-ratings` | Set stars on *unrated* photos. Off by default; never overwrites a rating you set. |
 | `--cache-dir` | Where results are cached. Default `~/.cache/photo_culler`; `--no-cache` disables. |
 | `--workers` | Parallel requests to Ollama (see [Speed](#speed)). |
-| `--report/--no-report` | Build the HTML contact sheet next to the CSV (default on). |
+| `--report/--no-report` | Build the HTML contact sheet next to the CSV (default off). |
+| `--host`, `--allow-remote` | Choose an Ollama endpoint and explicitly allow off-device image transport when needed. |
 | `--detail` | Print every photo as it is decided. |
 
 Defaults live in `config.yaml` and every one of them is actually read; flags override it.
@@ -399,10 +410,27 @@ exposure compensation informs visual assessment but never establishes a defect.
 
 ### Large archive runs
 
-Use archive_run.py with --output for disk-backed resumable quality analysis.
-The same model and v7 quality checks run with one-image CPU lookahead by
-default; use --no-prefetch for fully sequential operation. Reuse the same
-arguments and database to resume. HTML reports and saved thumbnails are
-optional (--html-report and --report-thumbnails); no full-photo preview
-cache is written by default. A 10 GiB free-space reserve is enforced
-(--min-free-gib). Keep the results and people databases backed up.
+Use `archive_run.py --output` for disk-backed quality analysis with one-image CPU
+lookahead. Use `--no-prefetch` for sequential operation. Reuse the same arguments
+and checkpoint to resume. Quality results and missing tags are tracked independently,
+so a failed tagging pass can resume without repeating quality analysis. Experimental
+`--eye-focus` records whether geometry is available and can revisit affected jobs.
+
+Analysis version 8 binds checkpoints and JSON cache entries to the source file version
+and analysis settings. Accurate runs also verify the model digest and Ollama version.
+Older JSON cache entries are ignored. Older archive databases remain available as
+historical results. Use the automatically named checkpoint or choose a new `--run-db`
+to reanalyse them. `--runtime-host` can reuse the configured checkpoint identity when
+both loopback endpoints report the same digest and Ollama version.
+
+The default exposure policy keeps most severe exposures in Review. Near-blank RAW
+previews also require Review, and low sharpness measurements no longer corroborate
+blur-based Delete verdicts. The remaining Delete cases require a near-blank rendered
+photo with a matching defect report. Originals stay in place.
+
+Burst grouping requires capture-time provenance and visual similarity. If only a
+filesystem or non-capture EXIF timestamp is available, grouping requires identical
+decoded RGB pixels. Archive export limits each group to 256 frames, so a longer burst
+can have multiple winners. HTML reports and saved thumbnails are optional
+(`--html-report` and `--report-thumbnails`). The default free-space reserve remains
+10 GiB (`--min-free-gib`).

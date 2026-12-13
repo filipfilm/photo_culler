@@ -89,7 +89,7 @@ class RawThumbnailExtractor:
                 return None, {}
 
             with Image.open(filepath) as image:
-                info = {"capture_time": self._capture_time_from_exif(image, filepath),
+                info = {**self._capture_time_info(image, filepath),
                         "capture_settings": from_image(image)}
                 return ImageOps.exif_transpose(image), info
 
@@ -129,7 +129,7 @@ class RawThumbnailExtractor:
                     if thumb.format == rawpy.ThumbFormat.JPEG:
                         with Image.open(io.BytesIO(thumb.data)) as image:
                             info = {
-                                "capture_time": self._capture_time_from_exif(image, filepath),
+                                **self._capture_time_info(image, filepath),
                                 "raw_saturated_fraction": saturation,
                                 "capture_settings": from_image(image),
                             }
@@ -142,24 +142,24 @@ class RawThumbnailExtractor:
                 rgb = raw.postprocess(
                     use_camera_wb=True, half_size=True, no_auto_bright=False, output_bps=8
                 )
-                return Image.fromarray(rgb), {"capture_time": self._mtime(filepath), "raw_saturated_fraction": saturation}
+                return Image.fromarray(rgb), {"capture_time": self._mtime(filepath), "capture_time_source": "mtime", "raw_saturated_fraction": saturation}
 
         except Exception as e:
             self.logger.error(f"Failed to process RAW file {filepath.name}: {e}")
             return None, {}
 
-    def _capture_time_from_exif(
-        self, image: Image.Image, filepath: Path
-    ) -> Optional[datetime]:
+    def _capture_time_info(self, image: Image.Image, filepath: Path) -> Dict:
         try:
             exif = image.getexif()
             if exif:
-                raw_value = exif.get_ifd(34665).get(_DATETIME_ORIGINAL) or exif.get(_DATETIME_ORIGINAL) or exif.get(_DATETIME)
+                original = exif.get_ifd(34665).get(_DATETIME_ORIGINAL) or exif.get(_DATETIME_ORIGINAL)
+                raw_value = original or exif.get(_DATETIME)
                 if raw_value:
-                    return datetime.strptime(str(raw_value), "%Y:%m:%d %H:%M:%S")
+                    return {"capture_time": datetime.strptime(str(raw_value), "%Y:%m:%d %H:%M:%S"),
+                            "capture_time_source": "capture" if original else "exif_modified"}
         except Exception:
             pass
-        return self._mtime(filepath)
+        return {"capture_time": self._mtime(filepath), "capture_time_source": "mtime"}
 
     @staticmethod
     def _mtime(filepath: Path) -> Optional[datetime]:

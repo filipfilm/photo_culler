@@ -10,12 +10,15 @@ import signal
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
 
-from people import scan, DEFAULT_DB, Catalogue
+from people import scan, DEFAULT_DB
 from batch import BatchCuller, ANALYSIS_VERSION, CONSECUTIVE_FAILURE_LIMIT
 from config import Config
 from cli import write_csv
 from report import generate_report
 from archive_store import ArchiveStore, DiskLimit, check_space
+from telemetry import HardwareMonitor, span, event
+from vision import BackendUnavailable, validate_host
+from provenance import SourceChanged, source_matches
 
 def interrupt(signum,frame):
     raise KeyboardInterrupt
@@ -28,12 +31,21 @@ def image_paths(root,extensions,output):
         if output!=root and output in p.resolve().parents: continue
         yield p
 
-def staggered_results(culler,paths,guard=lambda:None,prefetch=True):
+def staggered_results(culler,paths,guard=lambda:None,prefetch=True,telemetry=False):
     """One inference on caller thread; at most one next image prepared in a worker."""
+    def prepare(path):
+        with span("prepare",path,telemetry):
+            return culler.prepare_image(path)
+    def analyze(path,prepared):
+        with span("analyze",path,telemetry):
+            return culler.analyze_prepared(path,prepared)
     if not prefetch:
         for path in paths:
             guard()
-            yield path,culler.process_image(path)
+            if telemetry:
+                yield path,analyze(path,prepare(path))
+            else:
+                yield path,culler.process_image(path)
         return
     paths=iter(paths)
     pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="photo-prefetch")
@@ -42,15 +54,15 @@ def staggered_results(culler,paths,guard=lambda:None,prefetch=True):
         path=next(paths,None)
         if path is not None:
             guard()
-            future=pool.submit(culler.prepare_image,path)
+            future=pool.submit(prepare,path)
         while path is not None:
             prepared=future.result()
             next_path=next(paths,None)
             if next_path is not None:
                 guard()
-                future=pool.submit(culler.prepare_image,next_path)
+                future=pool.submit(prepare,next_path)
             else: future=None
-            result=culler.analyze_prepared(path,prepared)
+            result=analyze(path,prepared)
             del prepared
             yield path,result
             path=next_path
@@ -62,9 +74,15 @@ def staggered_results(culler,paths,guard=lambda:None,prefetch=True):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder",type=Path)
+    parser.add_argument("--model",help="Explicit Ollama vision model; must match resumed archive")
+    parser.add_argument("--runtime-host",help="Alternate loopback Ollama endpoint, verified against configured model digest and server version")
+    parser.add_argument("--allow-remote", action="store_true", help="Allow the configured Ollama host to receive photo pixels off-device")
     parser.add_argument("--db",type=Path,default=DEFAULT_DB,help="People database")
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--run-db",type=Path,help="Resume a specific analysis database")
+    parser.add_argument("--eye-focus",action="store_true",help="Experimental native-resolution landmark eye crops in the existing focus pass")
+    parser.add_argument("--no-result-cache",action="store_true",help="Recompute pending quality jobs without reading per-photo JSON cache entries")
+    parser.add_argument("--telemetry",action="store_true",help="Record 100ms macmon samples and timestamped per-photo stages")
     parser.add_argument("--no-prefetch",action="store_true",help="Disable one-image CPU lookahead")
     parser.add_argument("--ignore-exif",action="store_true",help="Ignore capture settings for digitized film")
     parser.add_argument("--html-report",action="store_true",help="Opt in to a limited visual report")
@@ -91,20 +109,32 @@ def main():
         check_space(guard_paths,int(a.min_free_gib*2**30))
     store=None
     lock=None
+    monitor=None
     try:
         signal.signal(signal.SIGTERM,interrupt)
         guard()
         cfg=Config.load()
-        # The model check runs before starting the archive. Existing per-image JSON is
-        # read for compatibility; new results are committed once to the database.
+        configured_host = validate_host(cfg.host, a.allow_remote)
+        runtime_host = configured_host
+        if a.runtime_host:
+            if not a.model:
+                parser.error("--runtime-host requires --model")
+            validate_host(configured_host)
+            runtime_host = validate_host(a.runtime_host)
+        if a.telemetry:
+            stamp=datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            monitor=HardwareMonitor(a.output/f"hardware_{stamp}.jsonl").start()
+            print(f"HARDWARE {monitor.path} interval_ms=100",flush=True)
+            event("monitor_start",interval_ms=100,hardware_path=str(monitor.path))
+        # Compatible per-photo cache entries share the checkpoint analysis identity.
         c=BatchCuller(cache_dir=cfg.resolved_cache_dir(),mode="accurate",max_workers=1,
-            ollama_model=cfg.model_name,ollama_host=cfg.host,timeout=cfg.timeout_seconds,
+            ollama_model=a.model or cfg.model_name,ollama_host=runtime_host,timeout=cfg.timeout_seconds,
             context_tokens=cfg.context_tokens,with_tags=True,verify_vision=True,
-            ignore_capture_settings=a.ignore_exif,retain_session_results=False,write_cache=False,
-            sharp_evidence_vetoes_delete=cfg.sharp_evidence_vetoes_delete)
-        identity=dict(folder=str(a.folder),version=ANALYSIS_VERSION,model=c.ollama_model,
-            host=cfg.host,context=cfg.context_tokens,ignore_exif=a.ignore_exif,
-            extensions=sorted(cfg.extensions),sharp_veto=cfg.sharp_evidence_vetoes_delete)
+            ignore_capture_settings=a.ignore_exif,retain_session_results=False,write_cache=False,read_cache=not a.no_result_cache,
+            sharp_evidence_vetoes_delete=cfg.sharp_evidence_vetoes_delete,eye_focus=a.eye_focus,people_db=a.db,
+            allow_remote=a.allow_remote, runtime_equivalent_host=configured_host if a.runtime_host else None)
+        identity = dict(folder=str(a.folder), analysis=c.analysis_identity,
+                        extensions=sorted(cfg.extensions))
         key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:16]
         dbpath=(a.run_db or a.output/f"archive_v{ANALYSIS_VERSION}_{key}.sqlite3").expanduser().resolve()
         dbpath.parent.mkdir(parents=True,exist_ok=True)
@@ -119,45 +149,83 @@ def main():
         if total==0: raise ValueError("No matching photos found")
         guard()
         face_status=scan(a.folder,a.db,guard=guard,progress_every=100,paths=store.active_paths(),total=total)
+        if c.eye_geometry is not None:
+            store.refresh_eye_jobs(c.eye_geometry, guard)
+        retry_cutoff = store.retry_cutoff()
         counts=store.counts()
         done=total-counts.get("Pending",0)-counts.get("Failed",0)
         print(f"QUALITY START {done}/{total} previously completed",flush=True)
         consecutive_failures=0
         processed=0
         from contextlib import closing
-        stream=staggered_results(c,store.pending(),guard,prefetch=not a.no_prefetch)
+        stream=staggered_results(c,store.pending(),guard,prefetch=not a.no_prefetch,telemetry=a.telemetry)
         with closing(stream):
             for path,r in stream:
-                if r.decision!="Failed" and not r.metrics.description:
-                    r.decision="Failed"
-                    r.issues.append("Missing description; retry on resume")
-                store.put(r)
+                committed = store.put(r)
+                if a.telemetry and committed:
+                    event("photo_committed",filepath=str(path),processing_ms=r.processing_ms,decision=r.decision)
                 processed+=1
                 if r.decision=="Failed":
-                    consecutive_failures+=1
                     logger.warning("Failed: %s (%s)",path.name,"; ".join(r.issues))
-                else: consecutive_failures=0
+                consecutive_failures = consecutive_failures + 1 if r.failure_kind == "backend" else 0
                 if processed%25==0 or processed==1:
                     counts=store.counts()
                     print(f"QUALITY {total-counts.get('Pending',0)}/{total} {counts}",flush=True)
-                if consecutive_failures>=CONSECUTIVE_FAILURE_LIMIT:
-                    print("STOPPED: consecutive analysis failures; restart to retry.",flush=True)
+                if r.failure_kind == "model" or consecutive_failures >= CONSECUTIVE_FAILURE_LIMIT:
+                    print("STOPPED: Ollama backend or model changed; restart to retry.",flush=True)
                     break
+            else:
+                backend_stopped = False
+                for result in store.pending_eyes(retry_cutoff):
+                    guard()
+                    try:
+                        updated = c.retry_eye(result)
+                    except SourceChanged:
+                        store.put(result)
+                        continue
+                    if updated is not None and updated.decision != "Failed":
+                        store.put(updated)
+                    elif updated is not None and updated.failure_kind in ("backend", "model"):
+                        backend_stopped = True
+                        break
+                if not backend_stopped:
+                    for result in store.pending_tags(retry_cutoff):
+                        guard()
+                        try:
+                            store.put(c.retry_tags(result), metadata_only=True)
+                        except SourceChanged:
+                            store.put(result)
+                        except BackendUnavailable as e:
+                            logger.warning("Metadata retries paused: %s", e)
+                            break
         guard()
-        counts=store.counts()
         stamp=datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        from focus_audit import enrich_store
+        print(f"FOCUS AUDIT {enrich_store(store,a.db,guard)} newly measured photographs",flush=True)
         csv_path=a.output/f"quality_{stamp}.csv"
-        write_csv(csv_path,store.export_results(cfg.grouping_enabled,cfg.burst_gap_seconds))
+        def current_exports():
+            for result in store.export_results(cfg.grouping_enabled, cfg.burst_gap_seconds):
+                if source_matches(result.filepath, result.source_fingerprint):
+                    yield result
+                else:
+                    store.put(result)
+        write_csv(csv_path, current_exports())
         print(f"QUALITY CSV {csv_path}",flush=True)
         if a.html_report:
             guard()
             print(f"QUALITY HTML {generate_report(csv_path,workers=2,thumbnails=a.report_thumbnails,limit=a.report_limit)}",flush=True)
+        counts = store.counts()
         print(f"FINISHED {total-counts.get('Pending',0)}/{total} {counts} face_scan_errors={bool(face_status)}",flush=True)
-        return int(bool(face_status or counts.get("Failed",0) or counts.get("Pending",0)))
+        return int(bool(face_status or any(counts.get(key) for key in
+                       ("Failed", "Pending", "Tags pending", "Eye geometry pending"))))
     except (KeyboardInterrupt,DiskLimit) as e:
         print(f"STOPPED: {e or 'interrupted'}; committed results retained. Resume using the same arguments.",flush=True)
         return 2
     finally:
+        if monitor:
+            monitor.stop()
+            event("monitor_stop",samples=monitor.samples,error=monitor.error)
+            print(f"HARDWARE STOP samples={monitor.samples} error={monitor.error}",flush=True)
         if store: store.close()
         if lock: lock.close()
         logger.removeHandler(handler)

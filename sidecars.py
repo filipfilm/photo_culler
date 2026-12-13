@@ -16,17 +16,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
-from xml.sax.saxutils import escape
+from xml.dom import Node, minidom
+from xml.parsers.expat import ExpatError
 import json
 import logging
-import xml.etree.ElementTree as ET
 
 try:
     from .decision import suggested_rating
     from .models import CullResult
+    from .provenance import source_matches
+    from .safe_output import atomic_output, output_state, reject_alias
 except ImportError:
     from decision import suggested_rating
     from models import CullResult
+    from provenance import source_matches
+    from safe_output import atomic_output, output_state, reject_alias
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +41,8 @@ CULLER_PREFIXES = (
     "CullerSuggestedRating:",
     "CullerBurst:",
     "CullerDuplicate:",
+    "Focus Review:",
+    "Subject Review:",
 )
 
 # ON1 generates its own keywords ("Person", "Sky", "T-shirt") and they do pile up. An
@@ -101,6 +107,10 @@ def culler_keywords(result: CullResult) -> List[str]:
     if result.metrics.orientation in ("rotate_cw","rotate_ccw","rotate_180"):
         keywords.append("Needs Rotation")
 
+    keywords.extend(result.metrics.focus_audit.get("flags",[]))
+    if result.metrics.burst_peaking.get("selected"):
+        keywords.append("Best Focus In Burst")
+
     if result.group_size > 1:
         role = "best" if result.is_best_of_group else "alternate"
         keywords.append(f"CullerBurst:{role}-of-{result.group_size}")
@@ -111,7 +121,7 @@ def culler_keywords(result: CullResult) -> List[str]:
 
 
 def _is_culler_keyword(keyword: str) -> bool:
-    return keyword in ("Recoverable Underexposure","Needs Rotation") or any(keyword.startswith(prefix) for prefix in CULLER_PREFIXES)
+    return keyword in ("Recoverable Underexposure","Needs Rotation","Best Focus In Burst") or any(keyword.startswith(prefix) for prefix in CULLER_PREFIXES)
 
 
 def _deduplicated(keywords: List[str]) -> List[str]:
@@ -158,10 +168,18 @@ def analysis_block(result: CullResult) -> Dict[str, str]:
         block["raw_saturated_fraction"] = f"{metrics.raw_saturated_fraction:.4f}"
     block["orientation"] = metrics.orientation
     if metrics.raw_recovery: block["raw_recovery"] = json.dumps(metrics.raw_recovery)
+    if metrics.focus_audit: block["focus_audit"] = json.dumps(metrics.focus_audit)
+    if metrics.burst_peaking: block["burst_peaking"] = json.dumps(metrics.burst_peaking)
     return block
 
 
 # ---------------------------------------------------------------------- ON1
+
+
+def _validate_source(result):
+    if result.source_fingerprint and not source_matches(result.filepath, result.source_fingerprint):
+        raise ValueError(f"Photo changed since analysis: {result.filepath}")
+
 
 
 def write_on1_sidecar(
@@ -173,37 +191,48 @@ def write_on1_sidecar(
     """Update the .on1 sidecar beside a photo. Returns False when there is none."""
     opts = _options_for(result, options, suggest_ratings)
     on1_file = result.filepath.with_suffix(".on1")
-    if not on1_file.exists():
-        return False
-
     try:
-        data = json.loads(on1_file.read_text())
+        expected = output_state(on1_file, ".on1")
+        reject_alias(on1_file, result.filepath)
+        if expected is None:
+            return False
+        data = json.loads(on1_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         logger.warning(f"Could not read {on1_file.name}: {e}")
         return False
 
-    photos = data.get("photos", {})
+    if not isinstance(data, dict) or not isinstance(data.get("photos"), dict):
+        logger.warning("Unexpected ON1 document structure in %s", on1_file.name)
+        return False
+    photos = data["photos"]
     filename = result.filepath.name
     photo_data = next(
-        (entry for entry in photos.values() if entry.get("name") == filename), None
+        (entry for entry in photos.values() if isinstance(entry, dict) and entry.get("name") == filename), None
     )
     if photo_data is None:
         return False
 
     metadata = photo_data.setdefault("metadata", {})
-    keywords: List[str] = []
+    if not isinstance(metadata, dict):
+        logger.warning("Unexpected ON1 metadata in %s", on1_file.name)
+        return False
+    existing = metadata.get("Keywords", [])
+    if not isinstance(existing, list) or not all(isinstance(kw, str) for kw in existing):
+        return False
+    keywords = [
+        kw for kw in existing
+        if not (opts.culler_keywords if _is_culler_keyword(kw) else override and opts.keywords)
+    ]
 
-    if override:
+    if override and opts.keywords:
         # ON1 regenerates its own keywords from these classifications, so leaving them
         # in place would undo the override on the next catalogue refresh.
         ml_classes = photo_data.get("ml_classes")
-        if ml_classes:
+        if isinstance(ml_classes, dict) and isinstance(ml_classes.get("classifications"), list):
             ml_classes["classifications"] = [
-                c for c in ml_classes.get("classifications", [])
-                if c.get("type") not in ("ONPanopticSegmenterV0", "PartialLabelingCSL")
+                c for c in ml_classes["classifications"]
+                if not isinstance(c, dict) or c.get("type") not in ("ONPanopticSegmenterV0", "PartialLabelingCSL")
             ]
-    else:
-        keywords = [kw for kw in metadata.get("Keywords", []) if not _is_culler_keyword(kw)]
 
     if opts.keywords and result.metrics.keywords:
         keywords.extend(result.metrics.keywords[:8])
@@ -212,7 +241,7 @@ def write_on1_sidecar(
 
     # With both keyword sources switched off there is nothing to add, so the field is
     # left exactly as ON1 wrote it rather than being rewritten with the stripped copy.
-    if opts.keywords or opts.culler_keywords or override:
+    if opts.keywords or opts.culler_keywords:
         metadata["Keywords"] = _deduplicated(keywords)
 
     description = result.metrics.description
@@ -231,9 +260,11 @@ def write_on1_sidecar(
     metadata.setdefault("MetadataDateOffset", 0)
 
     try:
-        on1_file.write_text(json.dumps(data, separators=(",", ":")))
+        with atomic_output(on1_file, ".on1", expected=expected,
+                           validate=lambda: _validate_source(result)) as handle:
+            json.dump(data, handle, separators=(",", ":"))
         return True
-    except OSError as e:
+    except (OSError, ValueError) as e:
         logger.warning(f"Could not write {on1_file.name}: {e}")
         return False
 
@@ -248,35 +279,77 @@ def write_on1_sidecar(
 # practically invisible.
 XMP_NAMESPACE = "http://filipfilm.github.io/photo_culler/1.0/"
 
-XMP_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="PhotoCuller">
-  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-    <rdf:Description rdf:about=""
-      xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-      xmlns:dc="http://purl.org/dc/elements/1.1/"
-      xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
-      xmlns:photoculler="{namespace}"
-      xmp:ModifyDate="{modify_date}"
-      xmp:CreatorTool="PhotoCuller"{rating_attr}{analysis_attrs}>
-      <dc:subject>
-        <rdf:Bag>
-{keywords_xml}
-        </rdf:Bag>
-      </dc:subject>
-      <dc:title>
-        <rdf:Alt>
-          <rdf:li xml:lang="x-default">{title}</rdf:li>
-        </rdf:Alt>
-      </dc:title>
-      <dc:description>
-        <rdf:Alt>
-          <rdf:li xml:lang="x-default">{description}</rdf:li>
-        </rdf:Alt>
-      </dc:description>
-{instructions_xml}    </rdf:Description>
+RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+DC = "http://purl.org/dc/elements/1.1/"
+XMP = "http://ns.adobe.com/xap/1.0/"
+PHOTOSHOP = "http://ns.adobe.com/photoshop/1.0/"
+XML = "http://www.w3.org/XML/1998/namespace"
+
+NEW_XMP = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="PhotoCuller">
+  <rdf:RDF xmlns:rdf="{RDF}">
+    <rdf:Description rdf:about="" xmlns:dc="{DC}" xmlns:xmp="{XMP}"
+                     xmp:CreatorTool="PhotoCuller"/>
   </rdf:RDF>
-</x:xmpmeta>
-"""
+</x:xmpmeta>"""
+
+
+def _children(parent, namespace, name):
+    return [child for child in parent.childNodes if child.nodeType == Node.ELEMENT_NODE
+            and child.namespaceURI == namespace and child.localName == name]
+
+
+def _text(element):
+    return "".join(child.data for child in element.childNodes
+                   if child.nodeType in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE))
+
+
+def _resource_descriptions(doc):
+    graphs = doc.getElementsByTagNameNS(RDF, "RDF")
+    if len(graphs) != 1 or doc.doctype is not None:
+        raise ValueError("Expected one XMP RDF graph without a document type")
+    descriptions = _children(graphs[0], RDF, "Description")
+    if not descriptions:
+        raise ValueError("XMP has no resource description")
+    about = descriptions[0].getAttributeNS(RDF, "about")
+    if any(not entry.getAttributeNS(RDF, "about") for entry in descriptions):
+        about = ""
+    return [entry for entry in descriptions if entry.getAttributeNS(RDF, "about") == about]
+
+
+def _prefix(element, namespace, preferred):
+    # Existing documents may bind the preferred prefix to a different namespace.
+    candidate = preferred
+    suffix = 0
+    while True:
+        ancestor = element
+        while ancestor.nodeType == Node.ELEMENT_NODE:
+            if ancestor.hasAttribute(f"xmlns:{candidate}"):
+                if ancestor.getAttribute(f"xmlns:{candidate}") == namespace:
+                    return candidate
+                break
+            ancestor = ancestor.parentNode
+        else:
+            element.setAttribute(f"xmlns:{candidate}", namespace)
+            return candidate
+        suffix += 1
+        candidate = f"{preferred}{suffix}"
+
+
+def _append(parent, namespace, preferred, name, value=None, language=None):
+    doc = parent.ownerDocument
+    prefix = _prefix(parent, namespace, preferred)
+    element = doc.createElementNS(namespace, f"{prefix}:{name}")
+    if value is not None:
+        element.appendChild(doc.createTextNode(str(value)))
+    if language is not None:
+        element.setAttributeNS(XML, "xml:lang", language)
+    parent.appendChild(element)
+    return element
+
+
+def _set_attribute(element, namespace, preferred, name, value):
+    prefix = _prefix(element, namespace, preferred)
+    element.setAttributeNS(namespace, f"{prefix}:{name}", str(value))
 
 
 def _camel(key: str) -> str:
@@ -309,29 +382,26 @@ def read_existing_xmp(xmp_file: Path) -> Dict:
         return existing
 
     try:
-        root = ET.parse(xmp_file).getroot()
-        description_elem = next(
-            (e for e in root.iter() if e.tag.endswith("Description")), None
-        )
-        if description_elem is None:
-            return existing
-
-        for name, value in description_elem.attrib.items():
-            if name.endswith("Rating"):
-                existing["rating"] = value
-
-        for child in description_elem:
-            if child.tag.endswith("subject"):
-                for li in child.iter():
-                    if li.tag.endswith("li") and li.text and not _is_culler_keyword(li.text):
-                        existing["keywords"].append(li.text)
-            elif child.tag.endswith("description"):
-                for li in child.iter():
-                    if li.tag.endswith("li") and li.text:
-                        existing["description"] = li.text
-                        break
-
-    except (OSError, ET.ParseError) as e:
+        descriptions = _resource_descriptions(minidom.parse(str(xmp_file)))
+        for entry in descriptions:
+            ratings = _children(entry, XMP, "Rating")
+            rating = entry.getAttributeNS(XMP, "Rating") or (_text(ratings[0]) if ratings else "")
+            if rating and existing["rating"] is None:
+                existing["rating"] = rating
+            for subject in _children(entry, DC, "subject"):
+                for bag in _children(subject, RDF, "Bag"):
+                    existing["keywords"].extend(
+                        _text(li) for li in _children(bag, RDF, "li")
+                        if _text(li) and not _is_culler_keyword(_text(li))
+                    )
+            for field in _children(entry, DC, "description"):
+                items = [li for alt in _children(field, RDF, "Alt") for li in _children(alt, RDF, "li")]
+                default = next((li for li in items if li.getAttributeNS(XML, "lang") == "x-default"), None)
+                if not existing["description"]:
+                    existing["description"] = _text(default or (items[0] if items else field))
+            if not existing["description"]:
+                existing["description"] = entry.getAttributeNS(DC, "description")
+    except (OSError, ExpatError, ValueError) as e:
         logger.warning(f"Could not read existing XMP {xmp_file.name}: {e}")
 
     return existing
@@ -348,9 +418,9 @@ def xmp_path_for(photo: Path) -> Path:
     replaced = photo.with_suffix(".xmp")
     appended = Path(str(photo) + ".xmp")
 
-    if replaced.exists():
+    if replaced.exists() or replaced.is_symlink():
         return replaced
-    if appended.exists():
+    if appended.exists() or appended.is_symlink():
         return appended
     return replaced
 
@@ -364,72 +434,122 @@ def write_xmp_sidecar(
     """Write a .xmp sidecar next to the photo, preserving existing user metadata."""
     opts = _options_for(result, options, suggest_ratings)
     xmp_file = xmp_path_for(result.filepath)
-    existing = read_existing_xmp(xmp_file)
-
-    keywords = [] if override else list(existing["keywords"])
-    if opts.keywords and result.metrics.keywords:
-        keywords.extend(result.metrics.keywords[:8])
-    if opts.culler_keywords:
-        keywords.extend(culler_keywords(result))
-
-    if opts.description and result.metrics.description:
-        description = result.metrics.description
-    elif not override and existing["description"]:
-        description = existing["description"]
-    elif opts.description:
-        description = f"PhotoCuller: {result.decision}"
-    else:
-        description = ""
-
-    # A star rating is the photographer's own shorthand, so the culler does not get to
-    # invent one unless asked. Its opinion is always available as the
-    # CullerSuggestedRating keyword. An existing rating is never overwritten either way;
-    # 0 means unrated, which is the only slot --suggest-ratings may fill.
-    existing_rating = (existing["rating"] or "").strip()
-    has_real_rating = bool(existing_rating) and existing_rating != "0"
-
-    if has_real_rating and not opts.force_rating:
-        rating_attr = f'\n      xmp:Rating="{escape(existing_rating)}"'
-    elif opts.rating is not None:
-        rating_attr = f'\n      xmp:Rating="{opts.rating}"'
-    elif has_real_rating:
-        rating_attr = f'\n      xmp:Rating="{escape(existing_rating)}"'
-    else:
-        rating_attr = ""
-
-    # Descriptions and keywords are free text straight from a model, so every value has
-    # to be escaped -- an unescaped ampersand produces a sidecar no photo app will open.
-    keywords_xml = "\n".join(
-        f"          <rdf:li>{escape(str(kw))}</rdf:li>" for kw in _deduplicated(keywords)
-    )
-    analysis_attrs = ""
-    instructions_xml = ""
-    if opts.analysis:
-        analysis_attrs = "\n" + "\n".join(
-            f'      photoculler:{_camel(key)}="{escape(str(value))}"'
-            for key, value in analysis_block(result).items()
-        )
-        instructions_xml = (
-            f"      <photoshop:Instructions>{escape(analysis_summary(result))}"
-            "</photoshop:Instructions>\n"
-        )
-
-    content = XMP_TEMPLATE.format(
-        namespace=XMP_NAMESPACE,
-        modify_date=datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-        rating_attr=rating_attr,
-        analysis_attrs=analysis_attrs,
-        keywords_xml=keywords_xml,
-        title=escape(result.filepath.stem),
-        description=escape(description),
-        instructions_xml=instructions_xml,
-    )
-
     try:
-        xmp_file.write_text(content, encoding="utf-8")
+        expected = output_state(xmp_file, ".xmp")
+        reject_alias(xmp_file, result.filepath)
+        doc = minidom.parse(str(xmp_file)) if expected is not None else minidom.parseString(NEW_XMP)
+        descriptions = _resource_descriptions(doc)
+        primary = descriptions[0]
+        if expected is None:
+            title = _append(primary, DC, "dc", "title")
+            alt = _append(title, RDF, "rdf", "Alt")
+            _append(alt, RDF, "rdf", "li", result.filepath.stem, "x-default")
+
+        if opts.keywords or opts.culler_keywords:
+            subjects = [item for entry in descriptions for item in _children(entry, DC, "subject")]
+            bags = [bag for item in subjects for bag in _children(item, RDF, "Bag")]
+            if any(entry.hasAttributeNS(DC, "subject") for entry in descriptions):
+                raise ValueError("Unsupported compact XMP keyword representation")
+            if subjects and any(not _children(item, RDF, "Bag") and (
+                _text(item).strip() or any(child.nodeType == Node.ELEMENT_NODE for child in item.childNodes)
+            ) for item in subjects):
+                raise ValueError("Unsupported XMP keyword representation")
+            if not bags:
+                subject = subjects[0] if subjects else _append(primary, DC, "dc", "subject")
+                bags = [_append(subject, RDF, "rdf", "Bag")]
+            preserved = []
+            for bag in bags:
+                for li in _children(bag, RDF, "li"):
+                    keyword = _text(li)
+                    selected = opts.culler_keywords if _is_culler_keyword(keyword) else override and opts.keywords
+                    if selected:
+                        bag.removeChild(li)
+                    else:
+                        preserved.append(keyword)
+            additions = []
+            if opts.keywords and result.metrics.keywords:
+                additions.extend(result.metrics.keywords[:8])
+            if opts.culler_keywords:
+                additions.extend(culler_keywords(result))
+            seen = {word.strip().lower() for word in preserved}
+            for kw in _deduplicated(additions):
+                if kw.strip().lower() not in seen:
+                    _append(bags[0], RDF, "rdf", "li", kw)
+
+        if opts.description:
+            fields = [(entry, item) for entry in descriptions
+                      for item in _children(entry, DC, "description")]
+            compact = [entry for entry in descriptions if entry.hasAttributeNS(DC, "description")]
+            text = result.metrics.description or f"PhotoCuller: {result.decision}"
+            filled = any(entry.getAttributeNS(DC, "description").strip() for entry in compact)
+            filled = filled or any(_text(item).strip() or any(
+                _text(li).strip() for li in item.getElementsByTagNameNS(RDF, "li")
+            ) for _, item in fields)
+            if override or opts.force_description or not filled:
+                if compact and not fields:
+                    _set_attribute(compact[0], DC, "dc", "description", text)
+                else:
+                    field = fields[0][1] if fields else _append(primary, DC, "dc", "description")
+                    alts = _children(field, RDF, "Alt")
+                    if not alts and _text(field).strip():
+                        for child in list(field.childNodes):
+                            if child.nodeType in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE):
+                                field.removeChild(child)
+                        field.appendChild(doc.createTextNode(text))
+                    else:
+                        alt = alts[0] if alts else _append(field, RDF, "rdf", "Alt")
+                        default = next((li for li in _children(alt, RDF, "li")
+                                        if li.getAttributeNS(XML, "lang") == "x-default"), None)
+                        if default is not None:
+                            while default.firstChild:
+                                default.removeChild(default.firstChild)
+                            default.appendChild(doc.createTextNode(text))
+                        else:
+                            _append(alt, RDF, "rdf", "li", text, "x-default")
+
+        if opts.rating is not None:
+            attributes = [entry for entry in descriptions if entry.hasAttributeNS(XMP, "Rating")]
+            elements = [item for entry in descriptions for item in _children(entry, XMP, "Rating")]
+            values = [entry.getAttributeNS(XMP, "Rating").strip() for entry in attributes]
+            values.extend(_text(item).strip() for item in elements)
+            if opts.force_rating or not any(value and value != "0" for value in values):
+                for entry in attributes or ([primary] if not elements else []):
+                    _set_attribute(entry, XMP, "xmp", "Rating", opts.rating)
+                for item in elements:
+                    while item.firstChild:
+                        item.removeChild(item.firstChild)
+                    item.appendChild(doc.createTextNode(str(opts.rating)))
+
+        if opts.analysis:
+            for entry in descriptions:
+                for attr in list(entry.attributes.values()):
+                    if attr.namespaceURI == XMP_NAMESPACE:
+                        entry.removeAttributeNode(attr)
+            for key, value in analysis_block(result).items():
+                _set_attribute(primary, XMP_NAMESPACE, "photoculler", _camel(key), value)
+            instructions = [item for entry in descriptions
+                            for item in _children(entry, PHOTOSHOP, "Instructions")]
+            compact = [entry for entry in descriptions if entry.hasAttributeNS(PHOTOSHOP, "Instructions")]
+            summary = analysis_summary(result)
+            if not instructions and not compact:
+                _append(primary, PHOTOSHOP, "photoshop", "Instructions", summary)
+            for item in instructions:
+                if _text(item).startswith("PhotoCuller: "):
+                    while item.firstChild:
+                        item.removeChild(item.firstChild)
+                    item.appendChild(doc.createTextNode(summary))
+            for entry in compact:
+                if entry.getAttributeNS(PHOTOSHOP, "Instructions").startswith("PhotoCuller: "):
+                    _set_attribute(entry, PHOTOSHOP, "photoshop", "Instructions", summary)
+        _set_attribute(primary, XMP, "xmp", "ModifyDate", datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
+        content = doc.toxml(encoding="utf-8")
+        minidom.parseString(content)  # Reject XML-forbidden characters before publication.
+        with atomic_output(xmp_file, ".xmp", expected=expected, binary=True,
+                           validate=lambda: _validate_source(result)) as handle:
+            handle.write(content)
         return True
-    except OSError as e:
-        logger.warning(f"Could not write {xmp_file.name}: {e}")
+    except (OSError, ExpatError, ValueError) as e:
+        logger.warning(f"Could not update {xmp_file.name}: {e}")
         return False
 
 

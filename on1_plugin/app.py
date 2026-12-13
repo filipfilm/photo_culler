@@ -10,6 +10,7 @@ Run it straight from a terminal too, for testing:
     python3.11 on1_plugin/app.py --fast ~/Pictures/Shoot
 """
 
+from copy import deepcopy
 from pathlib import Path
 from typing import List, Optional
 import os
@@ -108,7 +109,7 @@ class PluginRun:
             result = culler.process_image(entry.photo)
             results.append(result)
             error = "; ".join(result.issues) if result.decision == FAILED else ""
-            self._on_main(self.window.on_result, index, result, error)
+            self._on_main(self.window.on_result, index, deepcopy(result), error)
 
         if self.config.grouping_enabled and len(results) > 1:
             # Grouping needs every frame before it can say which one is the best of a
@@ -117,9 +118,9 @@ class PluginRun:
 
         message = ""
         if fast:
-            ready = sum(1 for e in self.entries if e.ready)
+            ready = sum(1 for result in results if result.decision != FAILED)
             message = f"Analysed {ready} photographs in fast mode - no model, no deletions"
-        self._on_main(self.window.on_analysis_finished, message)
+        self._on_main(self.window.on_analysis_finished, message, results)
 
     def _on_main(self, callback, *args):
         """Hop back to the thread that owns the window; Tk tolerates nothing else.

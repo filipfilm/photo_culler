@@ -26,7 +26,9 @@ try:
     from .decision import DELETE, FAILED, KEEP, REVIEW
     from .grouping import IMAGEHASH_AVAILABLE
     from .models import CullResult
-    from .sidecars import write_sidecar
+    from .provenance import source_matches
+    from .safe_output import atomic_output, output_state, reject_alias
+    from .sidecars import write_sidecar, xmp_path_for
     from .vision import ModelCannotSee, VisionUnavailable, detect_vision_model
 except ImportError:
     from batch import BatchCuller
@@ -34,7 +36,9 @@ except ImportError:
     from decision import DELETE, FAILED, KEEP, REVIEW
     from grouping import IMAGEHASH_AVAILABLE
     from models import CullResult
-    from sidecars import write_sidecar
+    from provenance import source_matches
+    from safe_output import atomic_output, output_state, reject_alias
+    from sidecars import write_sidecar, xmp_path_for
     from vision import ModelCannotSee, VisionUnavailable, detect_vision_model
 
 CSV_FIELDS = [
@@ -42,9 +46,9 @@ CSV_FIELDS = [
     "subject", "subject_sharpness", "exposure", "framing",
     "blur_score", "exposure_score", "composition_score", "overall_score",
     "measured_sharpness", "normalized_sharpness", "raw_saturated_fraction", "preview_blown_fraction", "preview_crushed_fraction", "subject_box", "focus_reason", "burst_size", "best_of_burst", "duplicate_of",
-    "description", "keywords", "processing_ms",
+    "description", "keywords", "processing_ms", "capture_time", "capture_time_source", "tags_pending",
     "aperture", "shutter_s", "iso", "focal_mm", "focal_35mm", "focus_distance_m",
-    "exposure_bias_ev", "flash", "camera", "lens", "capture_settings", "optical_context", "raw_recovery", "orientation", "action_keywords",
+    "exposure_bias_ev", "flash", "camera", "lens", "capture_settings", "optical_context", "raw_recovery", "orientation", "burst_peaking", "focus_audit", "eye_focus", "eye_geometry", "action_keywords", "csv_text_encoding",
 ]
 
 
@@ -64,6 +68,7 @@ def common_options(func):
         click.option("--model", "ollama_model", default=None,
                      help="Ollama vision model. Default: auto-detect the best installed one."),
         click.option("--host", default=None, help="Ollama host URL."),
+        click.option("--allow-remote", is_flag=True, help="Allow the configured Ollama host to receive photo pixels off-device."),
         click.option("--cache-dir", type=click.Path(), default=None,
                      help="Where analysis results are cached. Default: ~/.cache/photo_culler."),
         click.option("--ignore-exif", is_flag=True, help="Ignore photographic settings (e.g. camera-digitized film)."),
@@ -119,18 +124,35 @@ def print_result(result: CullResult):
         print(f"     keywords: {', '.join(metrics.keywords)}")
 
 
+_NUMERIC_CSV_FIELDS = {
+    "confidence", "blur_score", "exposure_score", "composition_score", "overall_score",
+    "measured_sharpness", "processing_ms",
+}
+
+
+def _spreadsheet_text(value):
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n", "'")) or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+    ):
+        return "'" + value
+    return value
+
+
 def write_csv(path: Path, results: Iterable[CullResult]):
+    expected = output_state(path, ".csv")
     path.parent.mkdir(parents=True, exist_ok=True)
     now = datetime.now().isoformat()
 
-    with open(path, "w", newline="", encoding="utf-8") as handle:
+    with atomic_output(path, ".csv", expected=expected) as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
         writer.writeheader()
         for result in results:
+            reject_alias(path, result.filepath)
             metrics = result.metrics
-            writer.writerow({
+            row = {
                 "timestamp": now,
-                "filepath": str(result.filepath),
+                "csv_text_encoding": "apostrophe-v1",
+                "filepath": str(result.filepath.absolute()),
                 "filename": result.filepath.name,
                 "decision": result.decision,
                 "confidence": f"{result.confidence:.2f}",
@@ -163,9 +185,23 @@ def write_csv(path: Path, results: Iterable[CullResult]):
                 "optical_context": json.dumps(metrics.optical_context),
                 "raw_recovery": json.dumps(metrics.raw_recovery),
                 "orientation": metrics.orientation,
-                "action_keywords": "; ".join(k for k,enabled in (
-                    ("Recoverable Underexposure",metrics.raw_recovery.get("recoverable")),
-                    ("Needs Rotation",metrics.orientation in ("rotate_cw","rotate_ccw","rotate_180"))) if enabled),
+                "capture_time": result.capture_time.isoformat() if result.capture_time else "",
+                "capture_time_source": result.capture_time_source,
+                "tags_pending": "yes" if result.tags_pending else "no",
+                "burst_peaking": json.dumps(metrics.burst_peaking),
+                "focus_audit": json.dumps(metrics.focus_audit),
+                "eye_focus": json.dumps(metrics.eye_focus),
+                "eye_geometry": json.dumps(metrics.eye_geometry),
+                "action_keywords": "; ".join(
+                    [k for k,enabled in (
+                        ("Recoverable Underexposure",metrics.raw_recovery.get("recoverable")),
+                        ("Needs Rotation",metrics.orientation in ("rotate_cw","rotate_ccw","rotate_180")),
+                        ("Best Focus In Burst",metrics.burst_peaking.get("selected"))) if enabled]
+                    +metrics.focus_audit.get("flags",[])),
+            }
+            writer.writerow({
+                field: value if field in _NUMERIC_CSV_FIELDS else _spreadsheet_text(value)
+                for field, value in row.items()
             })
 
 
@@ -227,10 +263,34 @@ def run_cull(sidecar_style: Optional[str], **kwargs) -> int:
     with_tags = config.tagging and not kwargs.get("no_tags", False)
     grouping = config.grouping_enabled and not kwargs.get("no_grouping", False)
 
+    files = BatchCuller.find_image_files(folder, extensions, recursive)
+    if not files:
+        print(f"No images with extensions {', '.join(extensions)} found in {folder}")
+        return 1
+    print(f"  {len(files)} photos to analyse\n")
+
+    started = datetime.now()
+    csv_path = (
+        Path(kwargs["csv_file"]) if kwargs.get("csv_file")
+        else folder / config.csv_dir / f"cull_{started:%Y%m%d_%H%M%S}.csv"
+    )
+    if not dry_run:
+        try:
+            destinations = [(csv_path, ".csv")]
+            if kwargs.get("report", False):
+                destinations.append((csv_path.with_suffix(".html"), ".html"))
+            for destination, suffix in destinations:
+                output_state(destination, suffix)
+                for source in files:
+                    reject_alias(destination, source)
+        except (OSError, ValueError) as e:
+            print(f"Invalid output: {e}")
+            return 1
+
     model = kwargs.get("ollama_model") or config.model_name
     if not fast and not model:
         try:
-            model = detect_vision_model(host)
+            model = detect_vision_model(host, allow_remote=kwargs.get("allow_remote", False))
         except VisionUnavailable as e:
             print(f"\n{e}\n")
             return 1
@@ -262,6 +322,7 @@ def run_cull(sidecar_style: Optional[str], **kwargs) -> int:
             use_ollama=not fast,
             ollama_model=model,
             ollama_host=host,
+            allow_remote=kwargs.get("allow_remote", False),
             timeout=config.timeout_seconds,
             context_tokens=config.context_tokens,
             burst_gap_seconds=config.burst_gap_seconds,
@@ -277,15 +338,8 @@ def run_cull(sidecar_style: Optional[str], **kwargs) -> int:
         print(f"\nCould not start the culler: {e}\n")
         return 1
 
-    files = culler.find_image_files(folder, extensions, recursive)
-    if not files:
-        print(f"No images with extensions {', '.join(extensions)} found in {folder}")
-        return 1
-    print(f"  {len(files)} photos to analyse\n")
-
-    started = datetime.now()
     results = culler.cull_folder(
-        folder, extensions, recursive=recursive, group_bursts=grouping
+        folder, extensions, recursive=recursive, group_bursts=grouping, image_files=files
     )
     elapsed = (datetime.now() - started).total_seconds()
 
@@ -295,27 +349,46 @@ def run_cull(sidecar_style: Optional[str], **kwargs) -> int:
     if not results:
         return 1
 
+    for result in results:
+        if result.source_fingerprint and not source_matches(result.filepath, result.source_fingerprint):
+            result.decision = FAILED
+            result.issues = ["Photo changed after analysis; retry with the current source"]
+
     if detail:
         print()
         for result in results:
             print_result(result)
 
+    if not dry_run:
+        try:
+            write_csv(csv_path, results)
+        except (OSError, ValueError) as e:
+            print(f"Could not write CSV: {e}")
+            return 1
+
     sidecars_written = 0
     if sidecar_style and not dry_run:
         override = kwargs.get("override", False)
         suggest_ratings = kwargs.get("suggest_ratings", False)
-        for result in tqdm(results, desc="Writing metadata", unit="file"):
-            if result.decision == FAILED:
-                continue
-            if write_sidecar(result, sidecar_style, override, suggest_ratings):
-                sidecars_written += 1
+        input_paths = {path.resolve() for path in files}
+        try:
+            for result in tqdm(results, desc="Writing metadata", unit="file"):
+                if result.decision == FAILED:
+                    continue
+                destination = (result.filepath.with_suffix(".on1") if sidecar_style == "on1"
+                               else xmp_path_for(result.filepath))
+                if destination.resolve() in input_paths:
+                    print(f"Skipping sidecar that overlaps an input: {destination}")
+                    continue
+                if write_sidecar(result, sidecar_style, override, suggest_ratings):
+                    sidecars_written += 1
+        except KeyboardInterrupt:
+            print("\nMetadata writing interrupted. The CSV contains the completed analysis.")
 
-    csv_path = (
-        Path(kwargs["csv_file"]) if kwargs.get("csv_file")
-        else folder / config.csv_dir / f"cull_{started:%Y%m%d_%H%M%S}.csv"
-    )
-    if not dry_run:
-        write_csv(csv_path, results)
+    incomplete = (culler.aborted_reason or len(results) != len(files)
+                  or any(r.decision == FAILED or (not fast and with_tags and not r.metrics.description)
+                         for r in results)
+                  or (sidecar_style and not dry_run and sidecars_written != len(results)))
 
     summarise(results, culler, elapsed)
 
@@ -336,10 +409,11 @@ def run_cull(sidecar_style: Optional[str], **kwargs) -> int:
                 print(f"  visual report: open '{report_path}'")
             except Exception as e:
                 print(f"  (could not build visual report: {e})")
+                incomplete = True
     else:
         print("  dry run: no CSV or report written; run without --dry-run, or use "
               "report.py on a previous run")
 
     print(f"\n  Search your photo app for PhotoCuller:Review to work through the "
           f"{sum(1 for r in results if r.decision == REVIEW)} uncertain frames.")
-    return 0
+    return int(bool(incomplete))

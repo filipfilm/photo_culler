@@ -21,21 +21,9 @@ REVIEW = "Review"
 DELETE = "Delete"
 FAILED = "Failed"
 
-# Phrases that describe a frame no amount of editing rescues. Matched as substrings
-# against the model's technical_issues, which is why they are short and generic.
-# Technical sharpness below this means the frame contains no resolved detail at all.
-# Well under blur_detector.SHARP_EVIDENCE_THRESHOLD, because a merely low score is not
-# evidence of anything (see that module's docstring) -- this is the floor.
+# Very low sharpness can suggest a review. Low texture and blur can produce
+# the same measurement, so it cannot corroborate a rejection.
 NO_DETAIL_THRESHOLD = 0.20
-
-FATAL_ISSUE_HINTS = (
-    "lens cap",
-    "finger over lens",
-    "accidental",
-    "pocket shot",
-    "completely black",
-    "completely white",
-)
 
 
 class CullDecider:
@@ -47,21 +35,12 @@ class CullDecider:
     # ------------------------------------------------------------------ helpers
 
     @staticmethod
-    def _has_fatal_issue(metrics: ImageMetrics) -> bool:
-        text = " ".join(metrics.technical_issues).lower()
-        return any(hint in text for hint in FATAL_ISSUE_HINTS)
-
-    @staticmethod
-    def _measurement_confirms_blur(metrics: ImageMetrics) -> bool:
-        """True when OpenCV found no critically sharp region anywhere in the frame.
-
-        Low technical sharpness is weak evidence on its own (see blur_detector.py), so
-        this only ever runs alongside a vision verdict that already said delete.
-        """
-        if metrics.cv_sharpness is None:
-            return False
-        return not _has_sharp_evidence(metrics.cv_sharpness) and (
-            metrics.cv_normalized_sharpness is None or not _has_sharp_evidence(metrics.cv_normalized_sharpness)
+    def _confirmed_blank_preview(metrics: ImageMetrics) -> bool:
+        issues = {issue.strip().lower().rstrip(".") for issue in metrics.technical_issues}
+        return (
+            ((metrics.crushed_fraction or 0) >= 0.98
+             and bool(issues & {"completely black", "lens cap", "lens cap on"}))
+            or ((metrics.blown_fraction or 0) >= 0.98 and "completely white" in issues)
         )
 
     @staticmethod
@@ -74,9 +53,10 @@ class CullDecider:
         return blown >= 0.15 or crushed >= 0.15
 
     def _sharp_evidence_blocks_delete(self, metrics: ImageMetrics) -> bool:
-        if not self.sharp_evidence_vetoes_delete or metrics.cv_sharpness is None:
-            return False
-        return _has_sharp_evidence(metrics.cv_sharpness)
+        return self.sharp_evidence_vetoes_delete and any(
+            score is not None and _has_sharp_evidence(score)
+            for score in (metrics.cv_sharpness, metrics.cv_normalized_sharpness)
+        )
 
     @staticmethod
     def _measurement_contradicts_good_exposure(metrics: ImageMetrics) -> bool:
@@ -112,27 +92,16 @@ class CullDecider:
             return REVIEW, 0.75, issues
 
         if verdict == "delete":
-            # Witness 1 is the model. Find a second one before acting on it.
-            # A preview cannot establish RAW recoverability. Reserve rejection for
-            # corroborated near-blank accidents or optical blur, otherwise review.
-            blank = max(metrics.blown_fraction or 0, metrics.crushed_fraction or 0) >= 0.98
-            if self._has_fatal_issue(metrics) and blank:
+            # A blank rendered preview cannot establish RAW recoverability.
+            if metrics.is_raw or metrics.raw_saturated_fraction is not None or metrics.eye_focus:
+                return REVIEW, 0.65, issues
+            if self._confirmed_blank_preview(metrics):
+                if self._sharp_evidence_blocks_delete(metrics):
+                    issues.append("model and measurement disagree on sharpness")
+                    return REVIEW, 0.50, issues
                 return DELETE, 0.90, issues
             if exposure in ("badly_under", "badly_over"):
                 return REVIEW, 0.65, issues
-
-            blur_case = sharpness == "unusable" and self._measurement_confirms_blur(metrics)
-            if blur_case and self._sharp_evidence_blocks_delete(metrics):
-                # The model called it unusable but the frame provably contains crisp
-                # detail. Shallow depth of field reads as "blurry" to a model looking at
-                # a downsample; trust the pixels and let a human settle it.
-                issues.append("model and measurement disagree on sharpness")
-                return REVIEW, 0.50, issues
-
-            if blur_case:
-                return DELETE, 0.85, issues
-
-            # Model wants it gone but nothing corroborates. Not enough to delete.
             return REVIEW, 0.55, issues
 
         if verdict == "keep":

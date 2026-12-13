@@ -83,11 +83,11 @@ def test_low_contrast_sharp_photo_survives():
 # --------------------------------------------------------------- deletion that should happen
 
 
-def test_two_witnesses_delete():
-    """Model says unusable and nothing in the frame resolves: that is a delete."""
+def test_low_sharpness_does_not_corroborate_blur():
+    """Weak edge evidence cannot distinguish optical blur from low texture."""
     assert decide(
         verdict="delete", subject_sharpness="unusable", cv_sharpness=NOT_SHARP
-    ) == DELETE
+    ) == REVIEW
 
 
 def test_preview_clipping_requires_review():

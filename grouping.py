@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Dict, List, Optional, Sequence
 import logging
+import hashlib
 
 # OpenCV is already required for quality analysis. Avoid the SciPy binary
 # dependency of imagehash.phash; the DCT hash is computed locally.
@@ -72,6 +73,21 @@ def compute_phash(image) -> Optional[str]:
         return None
 
 
+def visual_digest(image):
+    """Exact decoded RGB evidence for duplicates with uncertain capture time."""
+    width, height = image.size
+    digest = hashlib.sha256(f"{width}x{height}:".encode())
+    for y in range(0, height, 128):
+        digest.update(image.crop((0, y, width, min(y + 128, height))).convert("RGB").tobytes())
+    return digest.hexdigest()
+
+
+def _timestamp_pair_matches(a, b):
+    if a.capture_time_source == b.capture_time_source == "capture":
+        return True
+    return bool(a.visual_digest and a.visual_digest == b.visual_digest)
+
+
 def _hash_distance(a: Optional[str], b: Optional[str]) -> Optional[int]:
     if not a or not b or not IMAGEHASH_AVAILABLE:
         return None
@@ -101,6 +117,7 @@ def group_photos(
     results: Sequence[CullResult],
     burst_gap_seconds: float = DEFAULT_BURST_GAP_SECONDS,
     similar_distance: int = SIMILAR_DISTANCE,
+    use_peaking: bool = True,
 ) -> List[PhotoGroup]:
     """Partition results into bursts of visually similar, near-simultaneous frames."""
     usable = [r for r in results if r.decision != FAILED]
@@ -111,15 +128,15 @@ def group_photos(
     # output is chronological anyway.
     def order_key(result: CullResult):
         capture = getattr(result, "capture_time", None)
-        return (capture is None, capture, result.filepath.name)
+        return (capture is None, capture, result.filepath.name, str(result.filepath))
 
     ordered = sorted(usable, key=order_key)
 
-    return list(iter_ordered_groups(ordered, burst_gap_seconds, similar_distance))
+    return list(iter_ordered_groups(ordered, burst_gap_seconds, similar_distance, use_peaking=use_peaking))
 
 
 def iter_ordered_groups(ordered, burst_gap_seconds=DEFAULT_BURST_GAP_SECONDS,
-                        similar_distance=SIMILAR_DISTANCE, max_group_size=None):
+                        similar_distance=SIMILAR_DISTANCE, max_group_size=None, use_peaking=True):
     """Streaming grouping for already time-ordered usable results."""
     current=[]
     group_id=0
@@ -133,21 +150,38 @@ def iter_ordered_groups(ordered, burst_gap_seconds=DEFAULT_BURST_GAP_SECONDS,
         close_in_time=bool(prev_time and this_time and abs(this_time-prev_time)<=timedelta(seconds=burst_gap_seconds))
         distance=_hash_distance(previous.phash,result.phash)
         anchor_distance=_hash_distance(current[0].phash,result.phash)
-        same_burst=(close_in_time and distance is not None and distance<=similar_distance
+        same_burst=(close_in_time and _timestamp_pair_matches(previous,result)
+                    and _timestamp_pair_matches(current[0],result) and distance is not None and distance<=similar_distance
                     and anchor_distance is not None and anchor_distance<=similar_distance
                     and (max_group_size is None or len(current)<max_group_size))
         if same_burst:
             current.append(result)
         else:
-            yield _finalize_group(group_id,current)
+            yield _finalize_group(group_id,current,use_peaking)
             group_id+=1
             current=[result]
     if current:
-        yield _finalize_group(group_id,current)
+        yield _finalize_group(group_id,current,use_peaking)
 
 
-def _finalize_group(group_id: int, members: List[CullResult]) -> PhotoGroup:
+def _finalize_group(group_id: int, members: List[CullResult], use_peaking=True) -> PhotoGroup:
     best = min(members, key=_quality_key)
+    if use_peaking and len(members)>1:
+        # Keep model verdict, focus, exposure and framing categories intact.
+        # Only break ties between genuinely similar, equally classified frames.
+        def categories(r):
+            m=r.metrics
+            return r.decision,m.subject_sharpness,m.exposure,m.framing
+        candidates=[r for r in members if categories(r)==categories(best)
+                    and _hash_distance(best.phash,r.phash) is not None
+                    and _hash_distance(best.phash,r.phash)<=NEAR_IDENTICAL_DISTANCE]
+        if len(candidates)>1 and best.decision in (KEEP,REVIEW) and best.metrics.subject_sharpness in ("sharp","acceptable"):
+            try:
+                try: from .focus_peaking import choose_burst_focus
+                except ImportError: from focus_peaking import choose_burst_focus
+                best=choose_burst_focus(candidates,best)
+            except Exception as e:
+                logger.warning("Burst peaking unavailable: %s",e)
     return PhotoGroup(group_id=group_id, members=members, best=best)
 
 
@@ -155,6 +189,7 @@ def annotate_results(
     results: Sequence[CullResult],
     burst_gap_seconds: float = DEFAULT_BURST_GAP_SECONDS,
     demote_duplicates: bool = True,
+    use_peaking: bool = True,
 ) -> Dict[str, int]:
     """Tag each result with its burst, and optionally demote the also-rans.
 
@@ -162,7 +197,7 @@ def annotate_results(
     bad frame -- it is one the photographer probably does not need, which is a
     suggestion, not grounds for deletion.
     """
-    groups = group_photos(results, burst_gap_seconds=burst_gap_seconds)
+    groups = group_photos(results, burst_gap_seconds=burst_gap_seconds,use_peaking=use_peaking)
 
     bursts = 0
     demoted = 0

@@ -17,8 +17,8 @@ Run with /opt/homebrew/bin/python3.11 from the project directory:
 
 Review a suggested group, select the faces you have verified, and enter a name.
 Split or merge suggested groups manually; the original photos are never changed.
-Wait for a scan to finish before making corrections. Confirmed labels are stored
-in the catalogue only; automatic XMP export is not implemented.
+Confirmed labels are stored in the catalogue only. Automatic XMP export is
+unavailable.
 
 For a complete report-only archive run:
 
@@ -28,3 +28,8 @@ The scanner resumes from the local face database. Quality results are committed
 individually to SQLite and existing compatible JSON cache entries can be reused.
 Use the same arguments on restart; a final CSV is exported from the database.
 No original or ON1/XMP sidecar is changed.
+
+Face rescans commit the new geometry and source fingerprint together. Previously
+confirmed names stay in the catalogue. Legacy or stale geometry is excluded from
+focus analysis until a current scan is available. If a rescan replaces a face
+selected in a review window, refresh the group before assigning a name.

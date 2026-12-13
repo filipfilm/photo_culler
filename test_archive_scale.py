@@ -4,6 +4,7 @@ import csv
 import threading
 import pytest
 from PIL import Image
+from provenance import source_fingerprint
 from archive_store import ArchiveStore,check_space,DiskLimit
 from archive_run import staggered_results
 from batch import BatchCuller
@@ -13,7 +14,8 @@ from report import generate_report
 
 def result(path,decision="Keep"):
     return CullResult(path,decision,.8,ImageMetrics(.9,.9,.7,.87,description="test photo"),
-        capture_time=datetime(2026,1,1),phash="1234567890abcdef")
+        capture_time=datetime(2026,1,1),capture_time_source="capture",phash="1234567890abcdef",
+        source_fingerprint=source_fingerprint(path) if path.exists() else None)
 
 def test_archive_resume_and_streaming(tmp_path):
     p=tmp_path/"a.jpg";q=tmp_path/"b.jpg"

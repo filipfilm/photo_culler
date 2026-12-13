@@ -24,6 +24,10 @@ EXEMPT = {
     # temp dir, and cleans that directory up. It never touches the photographs it reads.
     "eval_harness.py",
     "test_no_destructive_operations.py",
+    # Replaces synthetic fixtures to exercise concurrent source changes.
+    "test_audit_resume.py",
+    # The atomic publisher replaces only validated outputs and unlinks its own temp file.
+    "safe_output.py",
 }
 
 # Calls that can destroy or relocate a file on disk.
